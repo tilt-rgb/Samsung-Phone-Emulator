@@ -1,5 +1,7 @@
 CC ?= cc
-CFLAGS ?= -O2 -Wall -Wextra -std=c11
+# -fno-stack-protector: SIGSYS exec handler runs with guest TLS,
+# stack canary would read the wrong TLS slot.
+CFLAGS ?= -O2 -Wall -Wextra -std=c11 -fno-stack-protector
 
 all: skernel
 

@@ -1,7 +1,13 @@
 # skernel P1 — one guest binary runs
 
-Status 2026-12-18: prototype built and partially validated in the VM;
-on-device run on the Edge 70 is the remaining P1 gate.
+Status 2026-12-18: **P1 succeeded on device** (stock Edge 70,
+Android 16): v2 ran guest toybox (`hello-from-guest`, exit 0) and
+guest sh (`hello-from-guest-sh`, exit 0), ~600+ trapped syscalls,
+guest linker loaded libraries from the rootfs via supervisor path
+rewriting, mmap PROT_EXEC from the shell domain worked. Host
+/dev/__properties__ leaked into the guest and one ADDFD failed on a
+directory open (O_PATH) with working fallback -- both addressed in
+P2 (`docs/P2_DESIGN.md`).
 
 Update 2026-12-18 (v2 diagnostic build): first on-device run produced no
 output and hung, log showing exactly one trapped close(5). Root cause

@@ -30,12 +30,23 @@ firmware is distributed with any of this.
   Inventory: 5,908 ELF, 802 executables, 367 init services (48
   Samsung), 69 HAL service executables, 41 APEX. Runtime APEX linker
   located/extracted; rootfs mapping documented in `docs/P1_DESIGN.md`.
-- **P1 prototype built** (`skernel/skernel.c`, design in
-  `docs/P1_DESIGN.md`): custom ELF loader + seccomp-notify supervisor
-  with path rewriting and syscall logging. Guest `sh`/`toybox` proven
-  under qemu-user; supervisor logic proven on x86_64 with a host
-  binary; static aarch64 binary cross-compiled (584 KB). Remaining
-  gate: on-device run via adb on the Edge 70.
+- **P1 done on device** (2026-12-18, stock Edge 70): guest toybox
+  and sh ran under the loader + seccomp-notify supervisor, exit 0,
+  ~600+ trapped syscalls, libraries loaded from the rootfs, mmap
+  PROT_EXEC from the shell domain worked. Design in
+  `docs/P1_DESIGN.md` (including the v1 jump-to-address-0 bug found
+  by the first on-device run and fixed in v2).
+- **P2 prototype built** (design in `docs/P2_DESIGN.md`): execve
+  re-entry via SIGSYS handler in the guest process (same PID, real
+  wait4 semantics), multi-tracee supervisor with per-process guest
+  cwd/exe, identity lies (uid/gid/uname/caps), relative/dirfd path
+  translation, selective /proc lies, /dev/binder+kvm blocked, and
+  guest properties served as a generated single prop_area memfd
+  (693 props from build.prop files; stat+fstat lies so bionic
+  accepts it instead of reading host properties). Validated on
+  x86_64 host rootfs (exec, nested shell exit codes, identity,
+  chdir, script exec) and guest getprop against the generated area
+  under qemu. Remaining gate: on-device P2 run via adb.
 
 ## Why Android-on-Android is easier than iOS-on-Android, in places
 
