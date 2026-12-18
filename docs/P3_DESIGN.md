@@ -341,3 +341,37 @@ writev + MSG_WAITALL like bionic); every property_service
 accept/msg/ack is logged. p3-test steps are timeout-wrapped
 (toybox `timeout` symlink added to bundle) so one hang cannot
 block the servicemanager part.
+
+Next on-device run: BINDER_TEST PASSED, external setprop/getprop
+ok, registry Found 0 -- but every real libbinder client logged
+"*** BAD COMMAND -2147454458 received from Binder driver" twice
+(-2147454458 = BR_TRANSACTION_COMPLETE) and the real
+servicemanager still spun in sched_yield x10000/window, never
+claiming. Two separate root causes:
+
+1. Servicemanager spin: the canned /sys/fs/selinux/status had
+   sequence=1. Odd sequence means "kernel is updating status";
+   libselinux selinux_status_updated() spins in sched_yield
+   until it turns even. servicemanager imports it, so its main
+   thread burned yields before ever claiming. Sequence is now 2.
+
+2. BAD COMMAND: WRITE_READ with read_size=0 is libbinder's
+   flush path (talkWithDriver(false), read_buffer=0). The
+   supervisor generated BR_TRANSACTION_COMPLETE from the write
+   side, reported read_consumed>0 and wrote to read_buffer=0.
+   libbinder then set mIn size over its stale buffer and later
+   parsed an old TRANSACTION_COMPLETE in executeCommand context
+   (which does not handle it) -> BAD COMMAND. Kernel semantics:
+   nothing is consumed on a flush; generated BRs stay in the
+   todo queue. Now read_size=0 queues generated BRs and reports
+   read_consumed=0; pending cmds/txns also ride the same read
+   after write-generated BRs (COMPLETE then REPLY, kernel todo
+   order) instead of only when the write generated nothing.
+   Every delivered BR stream is logged (cmd names + bytes).
+
+binder_test now validates every BR stream strictly (known cmds,
+exact sizes, ends exactly at read_consumed, COMPLETE before
+REPLY) and has a flush test: oneway ping with read_size=0 must
+report read_consumed=0 and deliver COMPLETE on the next read.
+VM: BINDER_TEST PASSED with strict validation. Expected on
+device: no BAD COMMAND, servicemanager claims, Found 1 services.
