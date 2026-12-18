@@ -64,6 +64,15 @@ struct Imported {
     char name[32];
 };
 
+int bppForFormat(int32_t format) {
+    // HAL_PIXEL_FORMAT: RGBA_8888=1 RGBX_8888=2 RGB_888=3
+    // RGB_565=4 BGRA_8888=5. Bootanimation uses RGB_565 (2bpp);
+    // hardcoding 4bpp made lock offsets/size wrong for it (P6).
+    if (format == 4) return 2;
+    if (format == 3) return 3;
+    return 4;
+}
+
 Imported* asImported(void* buffer) {
     if (!buffer) return nullptr;
     auto* imp = static_cast<Imported*>(buffer);
@@ -222,7 +231,8 @@ public:
                      ((uint64_t)(uint32_t)raw->data[8] << 32);
         imp->id = (uint64_t)(uint32_t)raw->data[9] |
                   ((uint64_t)(uint32_t)raw->data[10] << 32);
-        imp->size = (size_t)imp->stride * imp->height * 4;
+        imp->size = (size_t)imp->stride * imp->height *
+                    bppForFormat(imp->format);
         memcpy(imp->name, "skernel-gralloc", 16);
         if (imp->data[0] < 0 || imp->size == 0) {
             free(imp);
@@ -296,8 +306,9 @@ public:
         if (fence && fence->numFds > 0 && fence->data[0] >= 0)
             close(fence->data[0]);  // supervisor fences are pre-signaled
         uint8_t* p = static_cast<uint8_t*>(imp->map);
-        if (r.top > 0) p += (size_t)r.top * imp->stride * 4;
-        if (r.left > 0) p += (size_t)r.left * 4;
+        int bpp = bppForFormat(imp->format);
+        if (r.top > 0) p += (size_t)r.top * imp->stride * bpp;
+        if (r.left > 0) p += (size_t)r.left * bpp;
         cb(Error::NONE, p);
         return Return<void>();
     }
@@ -395,7 +406,8 @@ public:
             case kPixelFormatRequested: cb(Error::NONE, encodeI32(d.format)); break;
             case kUsage: cb(Error::NONE, encodeU64(d.usage)); break;
             case kAllocationSize:
-                cb(Error::NONE, encodeU64((uint64_t)d.width * d.height * 4));
+                cb(Error::NONE, encodeU64((uint64_t)d.width * d.height *
+                                          bppForFormat(d.format)));
                 break;
             case kStride: cb(Error::NONE, encodeU64(d.width)); break;
             default: cb(Error::UNSUPPORTED, hidl_vec<uint8_t>()); break;

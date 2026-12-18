@@ -87,19 +87,36 @@ int main(int argc, char **argv) {
      * (name, flags, parent, metadata-count) */
     memset(&in, 0, sizeof(in));
     p_token(&in, "android.gui.ISurfaceComposerClient");
-    p_string8(&in, "skernel-frame-test");
+    p_string16(&in, "skernel-frame-test"); /* writeUtf8AsUtf16 */
     p_i32(&in, 0); /* flags */
     p_null_binder(&in); /* parent */
     p_i32(&in, 0); /* LayerMetadata: empty map */
     rc = transact(client, 1, &in, &reply, 0);
     if (rc != 0) { printf("FRAME-TEST FAIL createSurface rc=%d\n", rc); return 1; }
     r = (struct reader){ reply.data, reply.size, 0 };
-    (void)r_i32(&r);
+    (void)r_i32(&r); /* exception */
+    int32_t result_size = r_i32(&r); /* CreateSurfaceResult size */
     uint32_t handle = r_binder_handle(&r);
-    uint32_t gbp = r_binder_handle(&r);
     int32_t layer_id = r_i32(&r);
-    printf("frame_test: createSurface handle=%u gbp=%u layerId=%d\n",
-           handle, gbp, layer_id);
+    char layer_name[64] = "";
+    r_string16(&r, layer_name, sizeof(layer_name));
+    int32_t transform_hint = r_i32(&r);
+    printf("frame_test: createSurface size=%d handle=%u layerId=%d "
+           "name=%s transformHint=%d\n", result_size, handle,
+           layer_id, layer_name, transform_hint);
+    if (!handle) return 1;
+    /* Real CreateSurfaceResult carries no producer (BLAST clients
+     * allocate locally); raw test uses the pre-created
+     * skernel.producer service like libgui_test. */
+    memset(&in, 0, sizeof(in));
+    p_token(&in, "android.os.IServiceManager");
+    p_string16(&in, "skernel.producer");
+    rc = transact(0, 1, &in, &reply, 0);
+    if (rc != 0) { printf("FRAME-TEST FAIL getService producer rc=%d\n", rc); return 1; }
+    r = (struct reader){ reply.data, reply.size, 0 };
+    (void)r_i32(&r);
+    uint32_t gbp = r_binder_handle(&r);
+    printf("frame_test: skernel.producer handle=%u\n", gbp);
     if (!gbp) return 1;
 
     /* IGraphicBufferProducer::connect, code FIRST+8 = 9

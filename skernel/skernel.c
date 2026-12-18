@@ -3743,12 +3743,511 @@ static void parcel_wr_queue_output(struct parcel_wr *w, struct vsurf *v,
     while (w->size % 4) parcel_wr_bytes(w, &replaced, 1); /* pad */
 }
 
+/* --- P6: real BLAST client (bootanimation) support ---
+ * Shapes proved by guest libgui disassembly (SM-S911B):
+ *  - gui ISurfaceComposer getDynamicDisplayInfoFromId=13 /
+ *    FromToken=14 reply DynamicDisplayInfo parcelable (i32 size
+ *    header); getActiveDisplayMode needs a mode whose id equals
+ *    activeDisplayModeId or SCC returns -2.
+ *  - Transaction::apply -> ui ISurfaceComposer code 8
+ *    setTransactionState (token discriminates from gui code 8
+ *    getSupportedFrameTimestamps): FrameTimelineInfo parcelable,
+ *    u32 layerCount + layer_state_t writes, u32 displayCount +
+ *    DisplayState writes, flags, applyToken, ... (tail skipped).
+ *  - layer_state_t write order and BufferData layout per audit;
+ *    GraphicBuffer flattenable GB01 words + fd objects.
+ * Buffers may arrive once with a cachedBufferId and later as
+ * hasBuffer=false references (cacheBuffers), so cache by id. */
+#define SF_DISPLAY_W 1080
+#define SF_DISPLAY_H 2340
+
+static void parcel_wr_f32(struct parcel_wr *w, float v) {
+    parcel_wr_bytes(w, &v, 4);
+}
+static void sf_write_dynamic_display_info(struct parcel_wr *w) {
+    /* DynamicDisplayInfo 124B: size, modes[1], activeId,
+     * renderFrameRate, colorModes[], activeColorMode,
+     * HdrCapabilities, autoLowLatency, gameContentType,
+     * preferredWideGamutColorMode. DisplayMode 64B: size, id,
+     * Size{12,w,h}, peakRefreshRate, vsyncRate, hdrTypes[],
+     * f32, appVsyncOffset, presentationDeadline, sfVsyncOffset,
+     * group. (Field sequence/count proved against guest libgui
+     * DisplayMode::readFromParcel; an earlier audit summed these
+     * as 120/60, which would make the AIDL reader rewind into
+     * the last fields.) */
+    parcel_wr_i32(w, 124);
+    parcel_wr_i32(w, 1); /* supportedDisplayModes count */
+    parcel_wr_i32(w, 1); /* element non-null */
+    parcel_wr_i32(w, 64);
+    parcel_wr_i32(w, 0); /* mode id */
+    parcel_wr_i32(w, 12);
+    parcel_wr_i32(w, SF_DISPLAY_W);
+    parcel_wr_i32(w, SF_DISPLAY_H);
+    parcel_wr_f32(w, 60.0f);
+    parcel_wr_f32(w, 60.0f);
+    parcel_wr_i32(w, 0); /* supportedHdrTypes */
+    parcel_wr_f32(w, 0.0f);
+    parcel_wr_i64(w, 0);
+    parcel_wr_i64(w, 0);
+    parcel_wr_i64(w, 0);
+    parcel_wr_i32(w, 0); /* group */
+    parcel_wr_i32(w, 0); /* activeDisplayModeId */
+    parcel_wr_f32(w, 60.0f); /* renderFrameRate */
+    parcel_wr_i32(w, 0); /* supportedColorModes */
+    parcel_wr_i32(w, 0); /* activeColorMode */
+    parcel_wr_i32(w, 20); /* HdrCapabilities size */
+    parcel_wr_i32(w, 0); /* supportedHdrTypes */
+    parcel_wr_f32(w, 0.0f);
+    parcel_wr_f32(w, 0.0f);
+    parcel_wr_f32(w, 0.0f);
+    parcel_wr_i32(w, 0); /* autoLowLatencyModeSupported */
+    parcel_wr_i32(w, 0); /* gameContentTypeSupported */
+    parcel_wr_i32(w, 0); /* preferredWideGamutColorMode */
+}
+
+struct sf_cached_buffer {
+    int32_t cached_id;
+    int fd; /* supervisor dup of guest memfd */
+    uint32_t w, h, stride;
+    int32_t format;
+    uint64_t buffer_id;
+    struct sf_cached_buffer *next;
+};
+static struct sf_cached_buffer *g_sf_cache;
+
+static int sf_bpp(int32_t format) {
+    /* HAL_PIXEL_FORMAT: RGBA_8888=1 RGBX_8888=2 RGB_888=3
+     * RGB_565=4 BGRA_8888=5 */
+    if (format == 4) return 2;
+    if (format == 3) return 3;
+    return 4;
+}
+
+/* Composite one guest buffer (memfd) to the frame file as RGBA. */
+static void sf_present_buffer(int fd, uint32_t w, uint32_t h,
+                              uint32_t stride, int32_t format,
+                              const char *what) {
+    if (!g_frame_file || fd < 0 || !w || !h || w > 4096 || h > 4096)
+        return;
+    int bpp = sf_bpp(format);
+    size_t size = (size_t)stride * h * bpp;
+    unsigned char *map = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        fprintf(g_log, "  sf: present %s mmap %zu: %s\n", what, size,
+                strerror(errno));
+        return;
+    }
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", g_frame_file);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { munmap(map, size); return; }
+    uint32_t hdr[5] = { 0x534b4652U, w, h, w, ++g_frame_seq };
+    fwrite(hdr, 4, 5, f);
+    if (bpp == 4 && stride == w) {
+        fwrite(map, 1, (size_t)w * h * 4, f);
+    } else {
+        unsigned char *row = malloc((size_t)w * 4);
+        for (uint32_t y = 0; y < h; y++) {
+            const unsigned char *src = map + (size_t)y * stride * bpp;
+            for (uint32_t x = 0; x < w; x++) {
+                unsigned char *dst = row + (size_t)x * 4;
+                if (format == 4) { /* RGB_565 */
+                    uint16_t v;
+                    memcpy(&v, src + (size_t)x * 2, 2);
+                    dst[0] = (unsigned char)(((v >> 11) & 31) * 255 / 31);
+                    dst[1] = (unsigned char)(((v >> 5) & 63) * 255 / 63);
+                    dst[2] = (unsigned char)((v & 31) * 255 / 31);
+                    dst[3] = 255;
+                } else if (format == 5) { /* BGRA -> RGBA */
+                    dst[0] = src[x * 4 + 2]; dst[1] = src[x * 4 + 1];
+                    dst[2] = src[x * 4 + 0]; dst[3] = src[x * 4 + 3];
+                } else if (bpp == 3) {
+                    dst[0] = src[x * 3]; dst[1] = src[x * 3 + 1];
+                    dst[2] = src[x * 3 + 2]; dst[3] = 255;
+                } else {
+                    memcpy(dst, src + (size_t)x * 4, 4);
+                }
+            }
+            fwrite(row, 1, (size_t)w * 4, f);
+        }
+        free(row);
+    }
+    fclose(f);
+    rename(tmp, g_frame_file);
+    munmap(map, size);
+    fprintf(g_log, "  sf: frame #%u %ux%u fmt=%d from %s -> %s\n",
+            g_frame_seq, w, h, format, what, g_frame_file);
+}
+
+/* --- layer_state_t skipping helpers (audit-proved order) --- */
+static void rd_skip(struct parcel_rd *r, size_t n) {
+    r->pos += n;
+    if (r->pos > r->size) r->pos = r->size;
+}
+/* strongBinder: flat object 24B + stability i32. Returns node for
+ * guest binders (BINDER type) or NULL. */
+static struct bnode *rd_binder(struct parcel_rd *r, pid_t from_tgid) {
+    struct flat_binder_object o;
+    memset(&o, 0, sizeof(o));
+    if (r->pos + sizeof(o) <= r->size)
+        memcpy(&o, r->data + r->pos, sizeof(o));
+    rd_skip(r, sizeof(o) + 4);
+    if ((o.type == BINDER_TYPE_BINDER ||
+         o.type == BINDER_TYPE_WEAK_BINDER) && o.u.binder)
+        return bnode_get(from_tgid, 0, o.u.binder, o.cookie, o.flags);
+    if (o.type == BINDER_TYPE_HANDLE ||
+        o.type == BINDER_TYPE_WEAK_HANDLE) {
+        struct bproc *from = bproc_get(from_tgid, 0, 0);
+        struct bhandle *h = from ? bhandle_lookup(from, o.u.handle)
+                                 : NULL;
+        return h ? bnode_by_id(h->node) : NULL;
+    }
+    return NULL;
+}
+static void rd_flattenable_skip(struct parcel_rd *r) {
+    int32_t len = parcel_rd_i32(r);
+    int32_t fds = parcel_rd_i32(r);
+    if (len < 0) len = 0;
+    rd_skip(r, ((size_t)len + 3) & ~(size_t)3);
+    if (fds > 0) rd_skip(r, (size_t)fds * 24);
+}
+static void rd_sized_bytes_skip(struct parcel_rd *r) {
+    /* Region/HdrMetadata: i32 flattenedSize + bytes pad4 */
+    int32_t len = parcel_rd_i32(r);
+    if (len > 0) rd_skip(r, ((size_t)len + 3) & ~(size_t)3);
+}
+static void rd_parcelable_skip(struct parcel_rd *r) {
+    size_t start = r->pos;
+    int32_t size = parcel_rd_i32(r);
+    if (size >= 4) {
+        r->pos = start + (size_t)size;
+        if (r->pos > r->size) r->pos = r->size;
+    }
+}
+static void rd_layer_metadata_skip(struct parcel_rd *r) {
+    int32_t count = parcel_rd_i32(r);
+    for (int32_t i = 0; i < count && i < 1024; i++) {
+        (void)parcel_rd_i32(r); /* key */
+        int32_t len = parcel_rd_i32(r); /* byteVector */
+        if (len > 0) rd_skip(r, ((size_t)len + 3) & ~(size_t)3);
+    }
+}
+/* Last transaction-completed callback seen in a layer_state.
+ * BLAST registers one per apply(); echoing it in code 1 keeps its
+ * pending-transaction bookkeeping moving. Release itself is the
+ * separate code 2 path below. */
+static struct bnode *g_sf_cb_listener;
+static int64_t g_sf_cb_id;
+static int32_t g_sf_cb_type;
+static int g_sf_cb_valid;
+
+static void rd_callback_vector_skip(struct parcel_rd *r, pid_t from) {
+    /* listenerCallbacks: count x { strongBinder; CallbackIdVector }
+     * CallbackIdVector: count x { i32 1; i64 id; i32 type } */
+    int32_t count = parcel_rd_i32(r);
+    for (int32_t i = 0; i < count && i < 1024; i++) {
+        struct bnode *listener = rd_binder(r, from);
+        int32_t n = parcel_rd_i32(r);
+        for (int32_t j = 0; j < n && j < 1024; j++) {
+            (void)parcel_rd_i32(r); /* parcelable header */
+            int64_t id = parcel_rd_i64(r);
+            int32_t type = parcel_rd_i32(r);
+            if (listener) {
+                g_sf_cb_listener = listener;
+                g_sf_cb_id = id;
+                g_sf_cb_type = type;
+                g_sf_cb_valid = 1;
+            }
+        }
+    }
+}
+static void rd_nullable_surfacecontrol_skip(struct parcel_rd *r,
+                                            pid_t from) {
+    int32_t has = parcel_rd_i32(r);
+    if (!has) return;
+    (void)rd_binder(r, from); /* client */
+    (void)rd_binder(r, from); /* handle */
+    (void)parcel_rd_i32(r); /* layerId */
+    char tmp[64];
+    parcel_rd_string16(r, tmp, sizeof(tmp)); /* name */
+    rd_skip(r, 16); /* u32 x4 */
+}
+
+/* Supervisor-originated one-way transaction to a guest listener.
+ * Descriptor proved by guest libgui disassembly: despite the C++
+ * class name ITransactionCompletedListener, the wire descriptor is
+ * android.gui.ITransactionComposerListener (40 UTF-16 chars; the
+ * "...CompletedListener" string does not exist in the binary).
+ * Bn onTransact checkInterface()s this token and never reads a
+ * reply; Bp sends both code 1 and code 2 TF_ONE_WAY. */
+static void sf_send_listener_txn(int nfd, struct bnode *listener,
+                                 uint32_t code, struct parcel_wr *w) {
+    if (!listener || !listener->alive || listener->virt) {
+        free(w->data);
+        return;
+    }
+    struct bproc *owner = bproc_get(listener->owner, 0, 0);
+    if (!owner || !owner->alive) {
+        free(w->data);
+        return;
+    }
+    struct btxn *ct = calloc(1, sizeof(*ct));
+    ct->id = g_next_txn_id++;
+    ct->domain = 0;
+    ct->from_tgid = 0;
+    ct->to_tgid = listener->owner;
+    ct->node = listener->id;
+    ct->target_ptr = listener->ptr;
+    ct->target_cookie = listener->cookie;
+    ct->code = code;
+    ct->flags = TF_ONE_WAY;
+    ct->pre_transformed = 1;
+    ct->data = w->data;
+    ct->data_size = w->size;
+    ct->offsets_size = w->noffsets * sizeof(uint64_t);
+    ct->offsets = malloc(ct->offsets_size ? ct->offsets_size : 8);
+    memcpy(ct->offsets, w->offsets, ct->offsets_size);
+    bproc_queue_txn(owner, ct);
+    binder_try_deliver(nfd, owner);
+}
+
+static void sf_listener_token(struct parcel_wr *w) {
+    parcel_wr_i32(w, (int32_t)0x80000000);
+    parcel_wr_i32(w, -1); /* workSourceUid */
+    parcel_wr_i32(w, 0x53595354); /* 'SYST' */
+    parcel_wr_string16(w, "android.gui.ITransactionComposerListener");
+}
+
+/* onReleaseBuffer (code 2): token, writeParcelable header i32 1,
+ * ReleaseCallbackId {u64 bufferId, u64 framenumber} (no size
+ * header), empty Fence flattenable {len=4, fdCount=0, hasFd=0},
+ * u32 transformHint. This is what returns the BLAST slot to the
+ * producer; without it dequeue stalls once slots are exhausted. */
+static void sf_send_release(int nfd, struct bnode *listener,
+                            uint64_t buffer_id, uint64_t frame_number) {
+    struct parcel_wr w = { 0 };
+    sf_listener_token(&w);
+    parcel_wr_i32(&w, 1); /* writeParcelable header */
+    parcel_wr_i64(&w, (int64_t)buffer_id);
+    parcel_wr_i64(&w, (int64_t)frame_number);
+    parcel_wr_i32(&w, 4); /* Fence flattenedSize */
+    parcel_wr_i32(&w, 0); /* Fence fdCount */
+    parcel_wr_i32(&w, 0); /* hasFenceFd */
+    parcel_wr_i32(&w, 0); /* transformHint */
+    fprintf(g_log, "  sf: release bufferId=%llu frame=%llu -> "
+            "listener owner %d\n",
+            (unsigned long long)buffer_id,
+            (unsigned long long)frame_number,
+            listener ? listener->owner : -1);
+    sf_send_listener_txn(nfd, listener, 2, &w);
+}
+
+/* onTransactionCompleted (code 1) with one TransactionStats
+ * echoing the registered CallbackId. Parcel (after token):
+ * ListenerStats header, count=1, TransactionStats header,
+ * callbackIdCount=1, CallbackId header, i64 id, i32 type,
+ * i64 latchTime, hasPresentFence=false, surfaceStatsCount=0.
+ * Not needed for buffer release (code 2), but BLAST expects the
+ * completed callback for its pending-transaction accounting. */
+static void sf_send_transaction_completed(int nfd) {
+    if (!g_sf_cb_valid) return;
+    struct bnode *listener = g_sf_cb_listener;
+    int64_t id = g_sf_cb_id;
+    int32_t type = g_sf_cb_type;
+    g_sf_cb_valid = 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t latch = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    struct parcel_wr w = { 0 };
+    sf_listener_token(&w);
+    parcel_wr_i32(&w, 1); /* ListenerStats header */
+    parcel_wr_i32(&w, 1); /* transactionStatsCount */
+    parcel_wr_i32(&w, 1); /* TransactionStats header */
+    parcel_wr_i32(&w, 1); /* callbackIdCount */
+    parcel_wr_i32(&w, 1); /* CallbackId header */
+    parcel_wr_i64(&w, id);
+    parcel_wr_i32(&w, type);
+    parcel_wr_i64(&w, latch);
+    parcel_wr_i32(&w, 0); /* hasPresentFence */
+    parcel_wr_i32(&w, 0); /* surfaceStatsCount */
+    fprintf(g_log, "  sf: transactionCompleted callbackId=%lld "
+            "type=%d -> listener owner %d\n",
+            (long long)id, type, listener ? listener->owner : -1);
+    sf_send_listener_txn(nfd, listener, 1, &w);
+}
+
+static void sf_parse_buffer_data(int nfd, struct parcel_rd *r,
+                                 struct bproc *from) {
+    int32_t cached_id = parcel_rd_i32(r);
+    int32_t has_buffer = parcel_rd_i32(r);
+    struct sf_cached_buffer *cb = NULL;
+    for (struct sf_cached_buffer *c = g_sf_cache; c; c = c->next)
+        if (c->cached_id == cached_id) cb = c;
+    if (has_buffer) {
+        /* GraphicBuffer flattenable */
+        size_t start = r->pos;
+        int32_t len = parcel_rd_i32(r);
+        int32_t fds = parcel_rd_i32(r);
+        const int32_t *gb = NULL;
+        if (len >= 52 && r->pos + (size_t)len <= r->size)
+            gb = (const int32_t *)(r->data + r->pos);
+        int guest_fd = -1;
+        size_t fd_off = r->pos + (((size_t)(len > 0 ? len : 0) + 3) &
+                                  ~(size_t)3);
+        if (fds > 0 && fd_off + 24 <= r->size) {
+            struct binder_fd_object fo;
+            memcpy(&fo, r->data + fd_off, sizeof(fo));
+            if (fo.type == BINDER_TYPE_FD) guest_fd = (int)fo.fd;
+        }
+        if (gb && gb[0] == 0x47423031 /*GB01*/) {
+            if (!cb) {
+                cb = calloc(1, sizeof(*cb));
+                cb->cached_id = cached_id;
+                cb->fd = -1;
+                cb->next = g_sf_cache;
+                g_sf_cache = cb;
+            }
+            cb->w = (uint32_t)gb[1];
+            cb->h = (uint32_t)gb[2];
+            cb->stride = (uint32_t)gb[3];
+            cb->format = gb[4];
+            cb->buffer_id = ((uint64_t)(uint32_t)gb[7] << 32) |
+                            (uint32_t)gb[8]; /* id hi/lo dwords */
+            if (guest_fd >= 0) {
+                int sfd = pidfd_getfd_from(from->tgid, guest_fd);
+                if (sfd >= 0) {
+                    if (cb->fd >= 0) close(cb->fd);
+                    cb->fd = sfd;
+                } else {
+                    fprintf(g_log, "  sf: buffer fd %d getfd: %s\n",
+                            guest_fd, strerror(-sfd));
+                }
+            }
+            fprintf(g_log, "  sf: bufferData cachedId=%d %ux%u "
+                    "stride=%u fmt=%d bufferId=%llu guestFd=%d\n",
+                    cached_id, cb->w, cb->h, cb->stride, cb->format,
+                    (unsigned long long)cb->buffer_id, guest_fd);
+        } else {
+            fprintf(g_log, "  sf: bufferData cachedId=%d len=%d "
+                    "fds=%d not GB01\n", cached_id, len, fds);
+        }
+        r->pos = start;
+        rd_flattenable_skip(r);
+    }
+    int32_t has_fence = parcel_rd_i32(r);
+    if (has_fence) rd_flattenable_skip(r);
+    uint64_t frame_number = (uint64_t)parcel_rd_i64(r);
+    struct bnode *listener = rd_binder(r, from->tgid);
+    (void)rd_binder(r, from->tgid);
+    (void)rd_binder(r, from->tgid); /* weakListener */
+    uint64_t cb_id = (uint64_t)parcel_rd_i64(r);
+    int32_t has_acquire = parcel_rd_i32(r);
+    uint64_t acquire = (uint64_t)parcel_rd_i64(r);
+    int32_t api = parcel_rd_i32(r);
+    fprintf(g_log, "  sf: bufferData frame=%llu listener=%s "
+            "cbId=%llu acquire=%d/%llu api=%d cached=%s\n",
+            (unsigned long long)frame_number,
+            listener ? "yes" : "null",
+            (unsigned long long)cb_id, has_acquire,
+            (unsigned long long)acquire, api, cb ? "yes" : "no");
+    if (cb && cb->fd >= 0)
+        sf_present_buffer(cb->fd, cb->w, cb->h, cb->stride,
+                          cb->format, "blast");
+    if (listener)
+        sf_send_release(nfd, listener, cb ? cb->buffer_id : 0,
+                        frame_number);
+}
+
+static void sf_parse_layer_state(int nfd, struct parcel_rd *r,
+                                 struct bproc *from) {
+    struct bnode *handle = rd_binder(r, from->tgid);
+    int32_t layer_id = parcel_rd_i32(r);
+    uint64_t what = (uint64_t)parcel_rd_i64(r);
+    rd_skip(r, 24); /* x y z layerStack flags mask */
+    rd_skip(r, 16); /* matrix22 */
+    rd_skip(r, 16); /* crop Rect */
+    rd_nullable_surfacecontrol_skip(r, from->tgid); /* relativeTo */
+    rd_nullable_surfacecontrol_skip(r, from->tgid); /* parent */
+    rd_skip(r, 16); /* color halfs as f32 x4 */
+    int32_t fv = parcel_rd_i32(r); /* floatVector */
+    if (fv > 0 && fv < 4096) rd_skip(r, (size_t)fv * 4);
+    rd_skip(r, 16); /* FloatRect */
+    rd_parcelable_skip(r); /* WindowInfo */
+    rd_sized_bytes_skip(r); /* transparentRegionHint */
+    uint32_t transform = (uint32_t)parcel_rd_i32(r);
+    rd_skip(r, 4 + 4 + 4 + 16); /* toDisplayInverse, bool, f32, halfs */
+    uint32_t dataspace = (uint32_t)parcel_rd_i32(r);
+    rd_sized_bytes_skip(r); /* HdrMetadata */
+    rd_sized_bytes_skip(r); /* surfaceDamage Region */
+    int32_t api = parcel_rd_i32(r);
+    int32_t has_sideband = parcel_rd_i32(r);
+    if (has_sideband) {
+        /* native_handle: version numFds numInts data... */
+        (void)parcel_rd_i32(r);
+        int32_t nf = parcel_rd_i32(r);
+        int32_t ni = parcel_rd_i32(r);
+        rd_skip(r, (size_t)(nf + ni > 0 ? nf + ni : 0) * 4);
+        if (nf > 0) rd_skip(r, (size_t)nf * 24);
+    }
+    rd_skip(r, 64); /* color matrix */
+    rd_skip(r, 4 + 4); /* cornerRadius, backgroundBlurRadius */
+    rd_layer_metadata_skip(r);
+    rd_skip(r, 16 + 4 + 4); /* halfs, u32, bool */
+    rd_callback_vector_skip(r, from->tgid);
+    struct bnode *release_listener = rd_binder(r, from->tgid);
+    rd_skip(r, 4 + 4 + 4 + 12 + 4 + 4 + 4);
+    /* frameRate, i32, f32, 3 byte-i32, u32, bool, bool */
+    int32_t blur = parcel_rd_i32(r);
+    if (blur > 0 && blur < 1024) rd_skip(r, (size_t)blur * 64);
+    rd_skip(r, 40); /* StretchEffect */
+    rd_skip(r, 16 + 16); /* bufferCrop, destinationFrame */
+    rd_skip(r, 4 + 4); /* bool, u32 */
+    int32_t has_buffer_data = parcel_rd_i32(r);
+    fprintf(g_log, "  sf: layerState handle=%s layerId=%d "
+            "what=%#llx transform=%u dataspace=%u api=%d "
+            "bufferData=%d releaseListener=%s pos=%zu/%zu\n",
+            handle ? "yes" : "null", layer_id,
+            (unsigned long long)what, transform, dataspace, api,
+            has_buffer_data, release_listener ? "yes" : "null",
+            r->pos, r->size);
+    if (has_buffer_data) sf_parse_buffer_data(nfd, r, from);
+    rd_parcelable_skip(r);
+    rd_parcelable_skip(r);
+    rd_skip(r, 4 + 4 + 4);
+}
+
+static void sf_set_transaction_state(int nfd, struct parcel_rd *r,
+                                     struct bproc *from) {
+    rd_parcelable_skip(r); /* FrameTimelineInfo */
+    uint32_t layers = (uint32_t)parcel_rd_i32(r);
+    fprintf(g_log, "  sf: setTransactionState layers=%u from %d\n",
+            layers, from->tgid);
+    for (uint32_t i = 0; i < layers && i < 64; i++)
+        sf_parse_layer_state(nfd, r, from);
+    uint32_t displays = (uint32_t)parcel_rd_i32(r);
+    for (uint32_t i = 0; i < displays && i < 16; i++) {
+        (void)rd_binder(r, from->tgid); /* token */
+        (void)rd_binder(r, from->tgid); /* surface */
+        rd_skip(r, 4 * 4 + 16 + 16 + 4 + 4 + 4 + 4);
+        /* what flags layerStack orientation viewport frame w h
+         * f32 i32 */
+    }
+    uint32_t flags = (uint32_t)parcel_rd_i32(r);
+    fprintf(g_log, "  sf: setTransactionState displays=%u "
+            "flags=%#x pos=%zu/%zu\n", displays, flags, r->pos,
+            r->size);
+    /* tail (applyToken, InputWindowCommands, desiredPresentTime,
+     * listenerCallbacks, uncacheBuffers, transactionId, merged)
+     * not needed for present/release; skipped. */
+    sf_send_transaction_completed(nfd);
+}
+
 /* Answer a transaction to a supervisor virtual node. Builds the
  * reply parcel (exception header first, AIDL style; IGBP replies
  * carry status as last i32 per BpGraphicBufferProducer, with no
  * exception header -- see per-case code). */
-static void binder_virt_txn(struct bproc *from, struct bnode *node,
-                            struct btxn *txn) {
+static void binder_virt_txn(int nfd, struct bproc *from,
+                            struct bnode *node, struct btxn *txn) {
     struct parcel_rd r = { txn->data, txn->data_size, 0 };
     (void)parcel_rd_i32(&r); (void)parcel_rd_i32(&r);
     (void)parcel_rd_i32(&r);
@@ -3770,6 +4269,13 @@ static void binder_virt_txn(struct bproc *from, struct bnode *node,
             node->virt == VIRT_GBP ?
                 "android.gui.IGraphicBufferProducer" :
                 "android.os.IBinder");
+    } else if (node->virt == VIRT_SF &&
+               !strcmp(iface, "android.ui.ISurfaceComposer") &&
+               txn->code == 8) {
+        /* Legacy setTransactionState (BLAST Transaction::apply).
+         * One-way from BLAST; reply parcel unused but harmless. */
+        sf_set_transaction_state(nfd, &r, from);
+        parcel_wr_i32(&w, 0);
     } else if (node->virt == VIRT_SF) {
         parcel_wr_i32(&w, 0); /* exception: none */
         switch (txn->code) {
@@ -3793,9 +4299,18 @@ static void binder_virt_txn(struct bproc *from, struct bnode *node,
         case 7: /* getPhysicalDisplayToken(id) */
             parcel_wr_binder(&w, virt_node_new(VIRT_DISPLAY), from);
             break;
-        case VIRT_SF_SET_TRANSACTION_STATE:
-            fprintf(g_log, "  sf: setTransactionState accepted, "
-                    "LayerState not parsed yet (BLAST step)\n");
+        case 8: /* gui getSupportedFrameTimestamps -> FrameEvent[] */
+            parcel_wr_i32(&w, 0);
+            break;
+        case 9: /* setPowerMode(token, mode) */
+            fprintf(g_log, "  sf: setPowerMode accepted\n");
+            break;
+        case 13: /* getDynamicDisplayInfoFromId */
+        case 14: /* getDynamicDisplayInfoFromToken */
+            sf_write_dynamic_display_info(&w);
+            fprintf(g_log, "  sf: getDynamicDisplayInfo code=%u "
+                    "-> %dx%d 60Hz mode0\n", txn->code,
+                    SF_DISPLAY_W, SF_DISPLAY_H);
             break;
         default:
             fprintf(g_log, "  sf: ISurfaceComposer code %u "
@@ -3805,9 +4320,10 @@ static void binder_virt_txn(struct bproc *from, struct bnode *node,
     } else if (node->virt == VIRT_SF_CLIENT) {
         parcel_wr_i32(&w, 0); /* exception: none */
         if (txn->code == 1) {
-            /* createSurface(name, flags, parent, metadata) */
+            /* createSurface(name, flags, parent, metadata):
+             * name is writeUtf8AsUtf16 (String16) in real libgui */
             char name[64] = "";
-            parcel_rd_string8(&r, name, sizeof(name));
+            parcel_rd_string16(&r, name, sizeof(name));
             int32_t flags = parcel_rd_i32(&r);
             struct vsurf *v = calloc(1, sizeof(*v));
             snprintf(v->name, sizeof(v->name), "%s",
@@ -3820,16 +4336,26 @@ static void binder_virt_txn(struct bproc *from, struct bnode *node,
             for (int i = 0; i < 4; i++) v->slots[i].memfd = -1;
             v->next = g_vsurfs;
             g_vsurfs = v;
+            (void)gbp;
             fprintf(g_log, "  sf: createSurface('%s', flags=%d) -> "
-                    "handle+gbp (default %ux%u, dequeue may resize)\n",
-                    v->name, flags, v->w, v->h);
-            /* CreateSurfaceResult subset: handle, gbp (divergence,
-             * see header), layerId, layerName, transformHint */
+                    "handle layerId=%llu (BLAST client allocates "
+                    "its own buffers)\n",
+                    v->name, flags,
+                    (unsigned long long)handle->id);
+            /* CreateSurfaceResult parcelable (real A14 shape,
+             * P6): i32 size, handle binder, i32 layerId,
+             * String16 layerName, i32 transformHint. Size =
+             * 4 + (24+4) + 4 + string16 + 4. */
+            {
+                size_t name_bytes =
+                    ((strlen(v->name) + 1) * 2 + 3) & ~(size_t)3;
+                parcel_wr_i32(&w, (int32_t)(4 + 28 + 4 + 4 +
+                                            name_bytes + 4));
+            }
             parcel_wr_binder(&w, handle, from);
-            parcel_wr_binder(&w, gbp, from);
             parcel_wr_i32(&w, (int32_t)handle->id);
-            parcel_wr_string8(&w, v->name);
-            parcel_wr_i32(&w, 0);
+            parcel_wr_string16(&w, v->name);
+            parcel_wr_i32(&w, 0); /* transformHint */
         } else {
             fprintf(g_log, "  sf: ISurfaceComposerClient code %u "
                     "unhandled, empty ok reply\n", txn->code);
@@ -4099,7 +4625,8 @@ reply:
  * getTransport, writeUint8 transport (EMPTY=0, HWBINDER=1,
  * PASSTHROUGH=2). Controlled fallback: supervisor answers only
  * getTransport/registerPassthroughClient for the graphics mapper
- * default instance; everything else routes to hwservicemanager. */
+ * and allocator (P6 BLAST allocation) default instances;
+ * everything else routes to hwservicemanager. */
 #define HW_MAPPER_FQNAME \
     "android.hardware.graphics.mapper@4.0::IMapper"
 static void hw_note_string(const char *s, char *name, size_t name_cap,
@@ -4323,7 +4850,8 @@ static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
              * exact fqname + "default" in a pointed buffer; this
              * transaction must not reach hwservicemanager. */
             if ((tr->code == 3 || tr->code == 8) &&
-                (hwexact || strstr(hwname, "graphics.mapper")) &&
+                (hwexact || strstr(hwname, "graphics.mapper") ||
+                 strstr(hwname, "graphics.allocator@4.0")) &&
                 (hwdefault || !hwinst[0] ||
                  !strcmp(hwinst, "default"))) {
                 fprintf(stderr, "hw: %s(%s/%s) -> %s "
@@ -4412,7 +4940,7 @@ static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
             return cap >= 4 ? 4 : 0;
         }
         if (node->virt) {
-            binder_virt_txn(from, node, txn);
+            binder_virt_txn(nfd, from, node, txn);
             btxn_free(txn);
             uint32_t br = BR_TRANSACTION_COMPLETE;
             if (cap >= 4) memcpy(out, &br, 4);

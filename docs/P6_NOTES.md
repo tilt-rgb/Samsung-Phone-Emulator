@@ -1,0 +1,94 @@
+# P6 notes: real Samsung bootanimation attempt
+
+Goal after P5a PASS (fix10): run the real SM-S911B
+`/system/bin/bootanimation` in the skernel rootfs and present its
+frames on the host SurfaceView, or identify the precise next
+blocker from one DIAG screenshot. Guest proprietary files live
+only in the local rootfs/APK, never in this repo.
+
+## What the guest binary does (audit)
+
+- No `bootanimation.zip`: Samsung QMG assets
+  `system/media/bootsamsung.qmg` + `bootsamsungloop.qmg`
+  (1080x2340). Drawing is CPU QMG decode (`libQmageDecoder`)
+  into a Surface lock buffer; the binary imports no EGL/GL
+  symbols despite DT_NEEDED-ing EGL/GLES/hwui/media/android/
+  androidfw/tinyalsa/jnigraphics.
+- It imports no symbols from libmedia, libandroid, libandroidfw,
+  libhwui, libGLESv1_CM or libtinyalsa, so those (plus
+  libOpenSLES for Qmage, and libjnigraphics with loud-failing
+  AndroidBitmap stubs) are replaced by SONAME-matching stubs
+  (`skernel/bootanim_stubs.c`). Real closure added instead:
+  libQmageDecoder, libexpat, libsecaudioinfo,
+  libsecnativefeature, libfloatingfeature, libstdc++.
+- Surface path is BLASTBufferQueue: createConnection,
+  getPhysicalDisplayIds/Token, getDynamicDisplayInfo,
+  setPowerMode, createSurface (`samsungani565`, RGB_565),
+  then local BufferQueue allocation + Transaction::apply
+  setTransactionState per frame.
+- Props: `service.bootanim.exit` is the stop signal,
+  `debug.sf.nobootanimation=1` exits immediately, `boot.fps`
+  out of range forces 12. p6-test sets exit=0,
+  nobootanimation=0, boot.fps=30, runs 12s, then exit=1 and
+  waits/kills cleanly. `PowerOn.ogg` does not exist in the
+  dump; audio wait is a possible first-run blocker to watch.
+
+## Supervisor / fake HAL work
+
+- Virtual SurfaceFlinger now answers gui
+  getDynamicDisplayInfoFromId/Token (13/14) with a 124-byte
+  DynamicDisplayInfo (one 64-byte DisplayMode, id 0 =
+  activeDisplayModeId, 1080x2340@60; field count proved
+  against guest libgui `DisplayMode::readFromParcel`),
+  setPowerMode (9), and ui setTransactionState (code 8,
+  token-discriminated from gui code 8).
+- createSurface reply is the real CreateSurfaceResult
+  parcelable (size, handle, layerId, layerName,
+  transformHint); no producer binder. frame_test now uses
+  `skernel.producer` for its raw producer like libgui_test.
+- setTransactionState parses layer_state_t/BufferData,
+  presents the GraphicBuffer memfd (RGB565/BGRA/RGB888/stride
+  conversion to the RGBA frame file), caches buffers by
+  cachedBufferId, and echoes release/completed callbacks.
+- Release callback: wire descriptor is
+  `android.gui.ITransactionComposerListener` (not
+  ...CompletedListener; proved in guest libgui). Code 2
+  onReleaseBuffer parcel = token, i32 1, u64 bufferId
+  (GraphicBuffer flattenable dwords +28 hi / +32 lo), u64
+  framenumber, empty Fence flattenable, u32 transformHint,
+  TF_ONE_WAY. Code 1 onTransactionCompleted echoes the
+  registered CallbackId in a minimal ListenerStats.
+- BLAST allocates locally, so a fake HIDL allocator is
+  required: `skernel/fake_allocator.cpp` exports
+  `HIDL_FETCH_IAllocator`, allocate is vtable slot 13 and its
+  callback order is (Error, stride, handles). It returns
+  exactly `count` SKGB memfd handles the fake mapper imports.
+  Supervisor getTransport fallback answers PASSTHROUGH for
+  mapper@4.0 and allocator@4.0 default instances; both HALs
+  are declared passthrough in the rootfs VINTF manifests.
+- Fake mapper bpp is format-aware (RGB565 = 2bpp) for
+  import size, lock offset and AllocationSize.
+
+## VM validation
+
+- x86 supervisor + frame_test: FRAME-TEST PASS 30 frames
+  (real createSurface shape + producer service).
+- x86 supervisor + binder_test: BINDER_TEST PASSED.
+- Synthetic setTransactionState client: display ids/info
+  (124B, mode 0 = active, 1080x2340), RGB565 BufferData
+  present, code 2 release and code 1 completed parcels
+  byte-exact against the audited shapes.
+- Guest libgui/bootanimation do not run meaningfully under
+  qemu-user; on-device result is the real test.
+
+## Expected on device
+
+P3/P4/P5 still pass, then P6: hwservicemanager ready,
+bootanimation alive after 12s, guestlog BootAnimation QMG
+load/draw lines, sf getDynamicDisplayInfo/createSurface
+samsungani565/layerState/bufferData/frame/release lines,
+Samsung animation on the SurfaceView, `P6-BOOTANIM PASS`,
+`P6A-RESULT PASS frames>=10`. If it fails, one DIAG
+screenshot should name the blocker (allocator/mapper load,
+audio wait, layer_state parse desync, QMG/AndroidBitmap,
+or exit-prop handling).

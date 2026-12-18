@@ -353,6 +353,30 @@ public:
 
 }  // namespace hardware::graphics::mapper::V4_0
 
+namespace hardware::graphics::allocator::V4_0 {
+
+// IAllocator 4.0 (P6 BLAST allocation). Guest libui
+// Gralloc4Allocator ctor calls IAllocator::getService("default",
+// false); allocate is vtable slot 13 (offset +104), right after
+// the IBase methods/destructors -- proved at the HIDL call site
+// in Gralloc4Allocator::allocate (libui+0x379bc). Callback order
+// is (Error, stride, handles), NOT (Error, handles, stride).
+// The guest iterates exactly the requested count of handles with
+// no size check, so an implementation must return exactly count
+// handles on success or fail the whole allocation.
+class IAllocator : public hidl::base::V1_0::IBase {
+public:
+    ~IAllocator() override;
+    virtual Return<void> allocate(
+            const hidl_vec<uint8_t>& descriptor, uint32_t count,
+            std::function<void(
+                    hardware::graphics::mapper::V4_0::Error,
+                    uint32_t stride,
+                    const hidl_vec<hidl_handle>& handles)> cb) = 0;
+};
+
+}  // namespace hardware::graphics::allocator::V4_0
+
 }  // namespace android
 
 static_assert(sizeof(android::hardware::hidl_string) == 16, "hidl_string");

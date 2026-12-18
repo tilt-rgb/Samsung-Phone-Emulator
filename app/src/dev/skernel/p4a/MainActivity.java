@@ -128,7 +128,8 @@ public class MainActivity extends Activity {
         File p3test = new File(rootfs, "system/bin/p3-test");
         log("P4A extract done p3-test exists=" + p3test.exists()
                 + " p4-test exists=" + new File(rootfs, "system/bin/p4-test").exists()
-                + " p5-test exists=" + new File(rootfs, "system/bin/p5-test").exists());
+                + " p5-test exists=" + new File(rootfs, "system/bin/p5-test").exists()
+                + " p6-test exists=" + new File(rootfs, "system/bin/p6-test").exists());
         log("P4A rootfs-version="
                 + readSmall(new File(rootfs,
                         "system/etc/skernel-rootfs-version")));
@@ -217,6 +218,31 @@ public class MainActivity extends Activity {
                    : "P5A-RESULT FAIL (see output above; log=" + log5
                         + " frameSeq=" + lastFrameSeq + ")");
         printDiagSummary(s5, rc5, log5);
+        // P6: real Samsung bootanimation (QMG via BLASTBufferQueue
+        // -> supervisor setTransactionState present + release).
+        int seqBefore6 = lastFrameSeq;
+        File log6 = new File(files, "p6a.log");
+        String[] cmd6 = new String[]{
+                skernel.getAbsolutePath(),
+                "--log", log6.getAbsolutePath(),
+                "--timeout", "60",
+                "--frame-file", frameFile.getAbsolutePath(),
+                rootfs.getAbsolutePath(),
+                "/system/bin/sh", "/system/bin/p6-test"};
+        StringBuilder captured6 = new StringBuilder();
+        int rc6 = runProcess(cmd6, files, 120, captured6);
+        log("P6A skernel exit=" + rc6);
+        String s6 = captured6.toString();
+        int frames6 = lastFrameSeq - seqBefore6;
+        boolean p6pass = s6.contains("P6-BOOTANIM PASS")
+                && frames6 >= 10;
+        log(p6pass ? "P6A-RESULT PASS (Samsung bootanimation on "
+                        + "SurfaceView, frames=" + frames6
+                        + " seq=" + lastFrameSeq + ")"
+                   : "P6A-RESULT FAIL (see output above; log=" + log6
+                        + " frames=" + frames6
+                        + " frameSeq=" + lastFrameSeq + ")");
+        printDiagSummary(s6, rc6, log6);
         log("P4A hint: adb logcat -s P4A ; avc denials: adb logcat | grep -i avc");
     }
 
@@ -228,12 +254,13 @@ public class MainActivity extends Activity {
      */
     private void printDiagSummary(String captured, int rc, File logFile) {
         java.util.regex.Pattern pat = java.util.regex.Pattern.compile(
-                "CKPT|LIBGUI|gralloc|skernel-mapper|fatal|signal|abort|exit="
+                "CKPT|LIBGUI|gralloc|skernel-mapper|skernel-allocator|fatal|signal|abort|exit="
                         + "|sf: (dequeue|request|connect)"
                         + "|guestlog|passthrough|dlopen|hal-open|hal-path"
                         + "|sku |check exit|rootfs-version|hwservicemanager"
                         + "|transport|waited|could not|missing|killed"
-                        + "|hw: |context manager|killed by signal",
+                        + "|hw: |context manager|killed by signal"
+                        + "|BootAnimation|bootanim|qmg|QMG|P6-|sf: (layerState|bufferData|setTransactionState|frame #|getDynamicDisplayInfo|createSurface|setPowerMode|release|transactionCompleted)",
                 java.util.regex.Pattern.CASE_INSENSITIVE);
         // fix4 photo: DIAG tail was startup openat(mapper@*.so)
         // spam; decisive lines (guestlog/passthrough/hal-open)
@@ -269,11 +296,11 @@ public class MainActivity extends Activity {
             // log file unreadable: stdout hits still shown
         }
         int from = Math.max(0, hits.size() - 40);
-        log("==== P5A-DIAG (skernel exit=" + rc + ", notify spam filtered="
+        log("==== DIAG (skernel exit=" + rc + ", notify spam filtered="
                 + lastNotifySpam + ", showing last " + (hits.size() - from)
                 + "/" + hits.size() + " relevant lines) ====");
         for (int i = from; i < hits.size(); i++) log("DIAG " + hits.get(i));
-        log("==== P5A-DIAG END (screenshot this block) ====");
+        log("==== DIAG END (screenshot this block) ====");
     }
 
     /** Poll supervisor frame file (SKFR header + RGBA) and blit. */

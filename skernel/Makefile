@@ -90,3 +90,23 @@ libgui_test: libgui_test.cpp guest_abi.h
 	    -pie -o $@ libgui_test.o \
 	    -L$(GUEST_LIB64_REAL) -L$(GUEST_LIB64) \
 	    -lgui -lbinder -lui -lutils -lcutils -llog -lc++ -lc -lm -ldl
+
+# P6 fake allocator: same guest-ABI build as fake_mapper.
+fake_allocator: fake_allocator.cpp guest_abi.h
+	clang $(GUEST_CXXFLAGS) -c fake_allocator.cpp -o fake_allocator.o
+	clang --target=aarch64-linux-android -nostdlib -fuse-ld=lld \
+	    -shared -o android.hardware.graphics.allocator@4.0-impl-skernel.so \
+	    fake_allocator.o -L$(GUEST_LIB64_REAL) -L$(GUEST_LIB64) \
+	    -lutils -lc++ -lc -lm -ldl -Wl,--no-undefined \
+	    -Wl,-soname,android.hardware.graphics.allocator@4.0-impl-skernel.so
+
+# P6 bootanimation stub libs: one source, many SONAMEs. The guest
+# binary DT_NEEDEDs these but imports no symbols from them (except
+# libjnigraphics AndroidBitmap_*, stubbed to fail loudly). Build
+# each with e.g.:
+#   make bootanim_stub STUB_SONAME=libhwui.so GUEST_LIB64_REAL=...
+bootanim_stub: bootanim_stubs.c
+	clang --target=aarch64-linux-android -nostdlib -fuse-ld=lld \
+	    -shared -fPIC -O2 -o $(STUB_SONAME) bootanim_stubs.c \
+	    -L$(GUEST_LIB64_REAL) -llog -Wl,--no-undefined \
+	    -Wl,-soname,$(STUB_SONAME)
