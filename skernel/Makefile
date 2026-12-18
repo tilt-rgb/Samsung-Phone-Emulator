@@ -20,10 +20,10 @@ skernel-aarch64: skernel.c
 
 # Raw-protocol binder shim test (guest program; static).
 binder_test: binder_test.c
-	$(CC) -O2 -Wall -Wextra -std=c11 -static -o $@ $<
+	$(CC) -O2 -Wall -Wextra -std=c11 -static -pthread -o $@ $<
 
 binder_test-aarch64: binder_test.c
-	aarch64-linux-gnu-gcc -O2 -Wall -Wextra -std=c11 -static -o $@ $<
+	aarch64-linux-gnu-gcc -O2 -Wall -Wextra -std=c11 -static -pthread -o $@ $<
 
 clean:
 	rm -f skernel skernel-aarch64 binder_test binder_test-aarch64

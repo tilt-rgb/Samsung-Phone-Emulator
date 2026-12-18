@@ -13,7 +13,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/types.h>
@@ -50,7 +54,8 @@ struct binder_fd_object {
 struct binder_ptr_cookie { uint64_t ptr, cookie; };
 
 #define BINDER_WRITE_READ IOC(3, 'b', 1, sizeof(struct binder_write_read))
-#define BINDER_SET_MAX_THREADS IOC(1, 'b', 5, 8)
+#define BINDER_SET_MAX_THREADS IOC(1, 'b', 5, 4) /* __u32, kernel UAPI */
+#define BINDER_SET_CONTEXT_MGR_EXT IOC(1, 'b', 13, sizeof(struct flat_binder_object))
 #define BINDER_VERSION IOC(3, 'b', 9, 4)
 #define BC_TRANSACTION IOC(1, 'c', 0, sizeof(struct binder_txn_data))
 #define BC_REPLY IOC(1, 'c', 1, sizeof(struct binder_txn_data))
@@ -74,6 +79,7 @@ struct binder_ptr_cookie { uint64_t ptr, cookie; };
 #define BR_SPAWN_LOOPER IOC(2, 'r', 13, 0)
 #define BR_DEAD_BINDER IOC(2, 'r', 15, 8)
 #define BR_FAILED_REPLY IOC(2, 'r', 17, 0)
+#define BR_TRANSACTION_SEC_CTX IOC(2, 'r', 20, sizeof(struct binder_txn_data) + 8)
 #define BINDER_TYPE_BINDER 0x73622a85U
 #define BINDER_TYPE_HANDLE 0x73682a85U
 #define BINDER_TYPE_FD 0x66642a85U
@@ -285,8 +291,9 @@ static int open_binder(void) {
                strerror(errno));
         return -1;
     }
-    size_t max_threads = 15;
-    ioctl(g_fd, BINDER_SET_MAX_THREADS, &max_threads);
+    uint32_t max_threads = 15;
+    if (ioctl(g_fd, BINDER_SET_MAX_THREADS, &max_threads) < 0)
+        printf("binder_test: SET_MAX_THREADS: %s\n", strerror(errno));
     void *map = mmap(NULL, 128 * 1024, PROT_READ,
                      MAP_PRIVATE | MAP_NORESERVE, g_fd, 0);
     if (map == MAP_FAILED) {
@@ -446,6 +453,140 @@ static void server_main(int ready_pipe) {
                 pos += handle_br(g_rbuf + pos, rused - pos, &dummy, &done);
             }
         }
+    }
+}
+
+/* --- servicemanager-shaped context manager test ---
+ * Claimer process: main thread claims context manager and sits in
+ * epoll on the binder fd (Looper shape: on ready, flush-only
+ * WRITE_READ with read_size 0), a threadpool thread blocks in
+ * WRITE_READ and answers transactions. Parent then listServices
+ * via handle 0, which must route to the claimer, not the
+ * supervisor registry. Guards the on-device servicemanager spin:
+ * epoll must not stay ready / flush must not loop. */
+static int g_ctx_fd;
+static volatile int g_ctx_flushes;
+static void *ctx_threadpool(void *arg) {
+    (void)arg;
+    unsigned char w[4096], r[8192];
+    size_t wlen = 0;
+    uint32_t bc = BC_ENTER_LOOPER;
+    memcpy(w, &bc, 4);
+    wlen = 4;
+    for (;;) {
+        /* parcel data is read by supervisor via process_vm_readv;
+         * force stores to materialize before the ioctl */
+        __asm__ volatile("" ::: "memory");
+        struct binder_write_read wr = { 0 };
+        wr.write_size = wlen;
+        wr.write_buffer = (uint64_t)w;
+        wr.read_size = sizeof(r);
+        wr.read_buffer = (uint64_t)r;
+        if (ioctl(g_ctx_fd, BINDER_WRITE_READ, &wr) < 0) {
+            printf("ctx: threadpool write_read: %s\n", strerror(errno));
+            fflush(stdout);
+            return NULL;
+        }
+        wlen = 0;
+        size_t pos = 0;
+        while (pos + 4 <= (size_t)wr.read_consumed) {
+            uint32_t br;
+            memcpy(&br, r + pos, 4);
+            if (br == BR_TRANSACTION || br == BR_TRANSACTION_SEC_CTX) {
+                struct binder_txn_data tr;
+                memcpy(&tr, r + pos + 4, sizeof(tr));
+                printf("ctx: txn code=%u target.ptr=%#llx from %d\n",
+                       tr.code, (unsigned long long)tr.target.ptr,
+                       tr.sender_pid);
+                fflush(stdout);
+                uint64_t buf = tr.data.ptr.buffer;
+                uint32_t fbc = BC_FREE_BUFFER;
+                memcpy(w + wlen, &fbc, 4); wlen += 4;
+                memcpy(w + wlen, &buf, 8); wlen += 8;
+                if (!(tr.flags & TF_ONE_WAY)) {
+                    /* heap parcel like libbinder (stack parcel
+                     * stores were being lost before supervisor
+                     * read them via process_vm_readv) */
+                    struct parcel *out = calloc(1, sizeof(*out));
+                    p_i32(out, 0); /* exception */
+                    if (tr.code == 4) { /* listServices */
+                        p_i32(out, 1);
+                        p_string16(out, "manager");
+                    }
+                    uint32_t rbc = BC_REPLY;
+                    struct binder_txn_data rtr = { 0 };
+                    rtr.data_size = out->size;
+                    rtr.offsets_size = out->noffsets * 8;
+                    rtr.data.ptr.buffer = (uint64_t)out->data;
+                    rtr.data.ptr.offsets = (uint64_t)out->offsets;
+                    memcpy(w + wlen, &rbc, 4); wlen += 4;
+                    memcpy(w + wlen, &rtr, sizeof(rtr));
+                    wlen += sizeof(rtr);
+                    /* leak out: supervisor reads it during ioctl */
+                }
+                pos += 4 + sizeof(tr) +
+                       (br == BR_TRANSACTION_SEC_CTX ? 8 : 0);
+            } else if (br == BR_INCREFS || br == BR_ACQUIRE ||
+                       br == BR_RELEASE || br == BR_DECREFS) {
+                struct binder_ptr_cookie pc;
+                memcpy(&pc, r + pos + 4, sizeof(pc));
+                uint32_t done_bc = br == BR_INCREFS ? BC_INCREFS_DONE
+                                                    : BC_ACQUIRE_DONE;
+                if (br == BR_INCREFS || br == BR_ACQUIRE) {
+                    memcpy(w + wlen, &done_bc, 4); wlen += 4;
+                    memcpy(w + wlen, &pc, sizeof(pc));
+                    wlen += sizeof(pc);
+                }
+                pos += 4 + sizeof(pc);
+            } else {
+                pos += 4; /* COMPLETE/NOOP/SPAWN_LOOPER */
+            }
+        }
+    }
+}
+static void ctx_claimer_main(int ready_pipe) {
+    g_ctx_fd = open("/dev/binder", O_RDWR | O_CLOEXEC);
+    if (g_ctx_fd < 0) _exit(2);
+    int32_t version = 0;
+    ioctl(g_ctx_fd, BINDER_VERSION, &version);
+    uint32_t max_threads = 15;
+    ioctl(g_ctx_fd, BINDER_SET_MAX_THREADS, &max_threads);
+    void *map = mmap(NULL, 128 * 1024, PROT_READ,
+                     MAP_PRIVATE | MAP_NORESERVE, g_ctx_fd, 0);
+    if (map == MAP_FAILED) _exit(3);
+    struct flat_binder_object obj = { 0 };
+    obj.flags = 0x100 | 0x1000; /* ACCEPTS_FDS | TXN_SECURITY_CTX */
+    obj.u.binder = SERVER_PTR;
+    obj.cookie = SERVER_PTR;
+    if (ioctl(g_ctx_fd, BINDER_SET_CONTEXT_MGR_EXT, &obj) < 0) {
+        printf("ctx: SET_CONTEXT_MGR_EXT: %s\n", strerror(errno));
+        fflush(stdout);
+        _exit(4);
+    }
+    pthread_t th;
+    if (pthread_create(&th, NULL, ctx_threadpool, NULL) != 0)
+        _exit(5);
+    printf("ctx: claimed context manager, threadpool running\n");
+    fflush(stdout);
+    if (write(ready_pipe, "R", 1) != 1) _exit(6);
+    /* Looper shape: epoll binder fd; on ready, flush-only
+     * WRITE_READ (read_size 0). Count flushes: a readiness bug
+     * spins here (servicemanager on device). */
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = g_ctx_fd };
+    epoll_ctl(ep, EPOLL_CTL_ADD, g_ctx_fd, &ev);
+    for (;;) {
+        struct epoll_event out;
+        int er = epoll_wait(ep, &out, 1, 10000);
+        if (er <= 0) continue;
+        g_ctx_flushes++;
+        if (g_ctx_flushes > 1000) {
+            printf("ctx: SPIN epoll flushes=%d\n", g_ctx_flushes);
+            fflush(stdout);
+            _exit(7);
+        }
+        struct binder_write_read wr = { 0 };
+        ioctl(g_ctx_fd, BINDER_WRITE_READ, &wr);
     }
 }
 
@@ -612,6 +753,114 @@ int main(void) {
     p_string16(&in, "again");
     rc = transact(handle, 1, &in, &reply, 0);
     CHECK(rc == 2, "txn to dead service rc=%d (want dead reply)", rc);
+    /* context manager claim + routed listServices */
+    int ctx_ready[2];
+    if (pipe(ctx_ready) < 0) return 1;
+    pid_t claimer = fork();
+    if (claimer == 0) {
+        close(ctx_ready[0]);
+        ctx_claimer_main(ctx_ready[1]);
+        _exit(0);
+    }
+    close(ctx_ready[1]);
+    char cch;
+    CHECK(read(ctx_ready[0], &cch, 1) == 1,
+          "context manager claimer ready");
+    memset(&in, 0, sizeof(in));
+    p_token(&in, "android.os.IServiceManager");
+    p_i32(&in, 15);
+    rc = transact(0, 4, &in, &reply, 0);
+    count = -1;
+    found = 0;
+    printf("ctx reply rc=%d size=%zu ints=%d %d %d %d\n", rc,
+           reply.size,
+           reply.size >= 4 ? *(int32_t *)reply.data : -99,
+           reply.size >= 8 ? *(int32_t *)(reply.data + 4) : -99,
+           reply.size >= 12 ? *(int32_t *)(reply.data + 8) : -99,
+           reply.size >= 16 ? *(int32_t *)(reply.data + 12) : -99);
+    if (rc == 0) {
+        struct reader rd = { reply.data, reply.size, 0 };
+        r_i32(&rd);
+        count = r_i32(&rd);
+        for (int i = 0; i < count; i++) {
+            char name[160];
+            r_string16(&rd, name, sizeof(name));
+            printf("  ctx service: %s\n", name);
+            if (strcmp(name, "manager") == 0) found = 1;
+        }
+    }
+    CHECK(rc == 0 && found,
+          "listServices via real context manager count=%d", count);
+    kill(claimer, SIGTERM);
+    waitpid(claimer, &status, 0);
+    printf("ok: claimer exited status=%d\n", WEXITSTATUS(status));
+    /* registry resumes after claimer death */
+    memset(&in, 0, sizeof(in));
+    p_token(&in, "android.os.IServiceManager");
+    p_i32(&in, 15);
+    rc = transact(0, 4, &in, &reply, 0);
+    count = -1;
+    if (rc == 0) {
+        struct reader rd = { reply.data, reply.size, 0 };
+        r_i32(&rd);
+        count = r_i32(&rd);
+    }
+    CHECK(rc == 0 && count == 0,
+          "registry resumes after claimer death count=%d", count);
+    /* property_service v2 setprop (supervisor fake init socket) */
+    {
+        int ps = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        struct sockaddr_un un = { .sun_family = AF_UNIX };
+        strcpy(un.sun_path, "/dev/socket/property_service");
+        int prc = ps >= 0 ? connect(ps, (struct sockaddr *)&un,
+                                    sizeof(un)) : -1;
+        int32_t result = -99;
+        if (prc == 0) {
+            unsigned char msg[256];
+            uint32_t cmd = 0x00020001U; /* PROP_MSG_SETPROP2 */
+            const char *nm = "skernel.test";
+            const char *vl = "hello-vm";
+            uint32_t nl = strlen(nm) + 1, vl2 = strlen(vl) + 1;
+            size_t off = 0;
+            memcpy(msg + off, &cmd, 4); off += 4;
+            memcpy(msg + off, &nl, 4); off += 4;
+            memcpy(msg + off, &vl2, 4); off += 4;
+            memcpy(msg + off, nm, nl); off += nl;
+            memcpy(msg + off, vl, vl2); off += vl2;
+            if (write(ps, msg, off) == (ssize_t)off)
+                if (read(ps, &result, 4) != 4) result = -98;
+        }
+        CHECK(prc == 0 && result == 0,
+              "property_service setprop skernel.test result=%d", result);
+        if (ps >= 0) close(ps);
+    }
+    /* logdw datagram (supervisor surfaces guest log) */
+    {
+        int ls = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        struct sockaddr_un un = { .sun_family = AF_UNIX };
+        strcpy(un.sun_path, "/dev/socket/logdw");
+        unsigned char pkt[256] = { 0 };
+        uint16_t hdr = 28;
+        memcpy(pkt + 2, &hdr, 2);
+        int32_t mypid = getpid();
+        memcpy(pkt + 4, &mypid, 4);
+        memcpy(pkt + 8, &mypid, 4);
+        unsigned char *pl = pkt + hdr;
+        pl[0] = 6; /* ERROR */
+        strcpy((char *)pl + 1, "binder_test");
+        strcpy((char *)pl + 1 + 12, "guestlog-probe");
+        size_t plen = 1 + 12 + 15;
+        uint16_t total = hdr + plen;
+        memcpy(pkt, &total, 2);
+        /* liblog connects the datagram socket, then writev;
+         * connect path is rewritten into rootfs by supervisor */
+        ssize_t sent = -1;
+        if (ls >= 0 && connect(ls, (struct sockaddr *)&un,
+                               sizeof(un)) == 0)
+            sent = send(ls, pkt, total, 0);
+        CHECK(sent == total, "logdw datagram sent=%zd", sent);
+        if (ls >= 0) close(ls);
+    }
     CHECK(munmap(g_binder_map, 128 * 1024) == 0,
           "munmap binder slot ok");
 

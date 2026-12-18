@@ -1686,9 +1686,26 @@ static void tracee_record_fd_kind(struct tracee *t, int fd,
     }
 }
 static const char *tracee_fd_path(struct tracee *t, int fd) {
-    for (int i = 0; i < t->nfds; i++)
-        if (t->fds[i].fd == fd) return t->fds[i].path;
+    /* threads share the fd table: search siblings, like fd_kind */
+    for (struct tracee *s = g_tracees; s; s = s->next) {
+        if (s->tgid != t->tgid) continue;
+        for (int i = 0; i < s->nfds; i++)
+            if (s->fds[i].fd == fd) return s->fds[i].path;
+    }
     return NULL;
+}
+/* How many fd records of kind/domain remain for this tgid (used to
+ * avoid declaring a binder endpoint dead when one dup is closed
+ * while another is still open). */
+static int tracee_count_fds(struct tracee *t, int kind, int domain) {
+    int n = 0;
+    for (struct tracee *s = g_tracees; s; s = s->next) {
+        if (s->tgid != t->tgid) continue;
+        for (int i = 0; i < s->nfds; i++)
+            if (s->fds[i].kind == kind && s->fds[i].domain == domain)
+                n++;
+    }
+    return n;
 }
 /* fd record for (tgid, fd): threads share the process fd table, but
  * tracees are per-tid, so search siblings too. */
@@ -2061,8 +2078,13 @@ struct binder_fd_object {
 };
 
 #define BINDER_WRITE_READ IOC(3, 'b', 1, sizeof(struct binder_write_read))
-#define BINDER_SET_IDLE_TIMEOUT IOC(IOC_WRITE, 'b', 3, 8)
-#define BINDER_SET_MAX_THREADS IOC(IOC_WRITE, 'b', 5, 8)
+/* Ioctl numbers audited against kernel UAPI binder.h: argument
+ * sizes are part of the number. SET_MAX_THREADS is _IOW('b',5,__u32)
+ * (size 4, 0x40046205); with size 8 it never matched and every
+ * libbinder process got -EINVAL on device (clients survived, but
+ * max_threads stayed 0 so BR_SPAWN_LOOPER logic never engaged). */
+#define BINDER_SET_IDLE_TIMEOUT IOC(IOC_WRITE, 'b', 3, 8) /* __s64 */
+#define BINDER_SET_MAX_THREADS IOC(IOC_WRITE, 'b', 5, 4) /* __u32 */
 #define BINDER_SET_IDLE_PRIORITY IOC(IOC_WRITE, 'b', 6, 4)
 #define BINDER_SET_CONTEXT_MGR IOC(IOC_WRITE, 'b', 7, 4)
 #define BINDER_THREAD_EXIT IOC(IOC_WRITE, 'b', 8, 4)
@@ -2073,6 +2095,11 @@ struct binder_fd_object {
  * context manager on device (registry kept answering Found 0). */
 #define BINDER_SET_CONTEXT_MGR_EXT \
     IOC(IOC_WRITE, 'b', 13, sizeof(struct flat_binder_object))
+#define BINDER_FREEZE IOC(3, 'b', 14, 12) /* binder_freeze_info */
+#define BINDER_GET_NODE_DEBUG_INFO IOC(3, 'b', 15, 24)
+#define BINDER_ENABLE_ONEWAY_SPAM_DETECTION IOC(IOC_WRITE, 'b', 16, 4)
+#define BINDER_GET_NODE_INFO_FOR_REF IOC(3, 'b', 17, 24)
+#define BINDER_GET_EXTENDED_ERROR IOC(IOC_READ, 'b', 18, 12)
 #define BINDER_PROTOCOL_VERSION 8
 
 #define BC_TRANSACTION IOC(IOC_WRITE, 'c', 0, sizeof(struct binder_txn_data))
@@ -2190,6 +2217,7 @@ struct bproc {
     int max_threads;
     int looper_threads;
     int spawn_looper_pending;
+    long wr_count;
     uint32_t next_handle;
     struct bhandle *handles;
     struct bdeath *deaths;
@@ -2413,6 +2441,7 @@ static int pidfd_getfd_from(pid_t pid, int fd) {
 /* Forward declarations for delivery/wake. */
 static void binder_try_deliver(int nfd, struct bproc *p);
 static void binder_proc_died(int nfd, pid_t tgid);
+static int binder_proc_gone(pid_t pid);
 
 /* Transform parcel objects for receiver; installs fds into receiver
  * via its pending notify req. data/offsets are supervisor copies. */
@@ -2991,6 +3020,13 @@ static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
             handle, tr->code, tr->flags, from->tgid, from_tid,
             txn->data_size, txn->offsets_size);
     if (handle == 0) {
+        /* A claimer killed and reaped by its guest parent may not
+         * have been noticed yet (death check runs between
+         * notifies); routing to it would queue into a dead proc
+         * and hang the client instead of resuming the registry. */
+        if (g_ctx_mgr[from->domain] &&
+            binder_proc_gone(g_ctx_mgr[from->domain]))
+            binder_proc_died(nfd, g_ctx_mgr[from->domain]);
         pid_t mgr = g_ctx_mgr[from->domain];
         if (mgr && mgr != from->tgid) {
             struct bproc *to = bproc_get(mgr, from->domain, 0);
@@ -3037,6 +3073,8 @@ static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
             if (cap >= 4) memcpy(out, &br, 4);
             return cap >= 4 ? 4 : 0;
         }
+        if (node->alive && binder_proc_gone(node->owner))
+            binder_proc_died(nfd, node->owner);
         if (!node->alive) goto dead;
         struct bproc *to = bproc_get(node->owner, from->domain, 0);
         if (!to || !to->alive) goto dead;
@@ -3115,8 +3153,15 @@ static size_t binder_route_reply(int nfd, struct bproc *from, pid_t from_tid,
     if (reply->offsets_size)
         child_read(from_tid, tr->data.ptr.offsets, reply->offsets,
                    reply->offsets_size);
-    fprintf(g_log, "  binder: BC_REPLY %d -> %d/%d (%zu bytes)\n",
-            from->tgid, reply->to_tgid, reply->to_tid, reply->data_size);
+    fprintf(g_log, "  binder: BC_REPLY %d -> %d/%d (%zu bytes) "
+            "ints=%d %d %d\n",
+            from->tgid, reply->to_tgid, reply->to_tid, reply->data_size,
+            reply->data_size >= 4 ? *(int32_t *)reply->data : -99,
+            reply->data_size >= 8 ? *(int32_t *)(reply->data + 4) : -99,
+            reply->data_size >= 12 ? *(int32_t *)(reply->data + 8) : -99);
+    fprintf(g_log, "  binder: BC_REPLY buffer %#llx offsets_size=%zu\n",
+            (unsigned long long)tr->data.ptr.buffer,
+            reply->offsets_size);
     struct bproc *to = bproc_get(reply->to_tgid, from->domain, 0);
     btxn_free(orig);
     if (to && to->alive) {
@@ -3269,6 +3314,10 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
     }
     if (cmd == BINDER_SET_CONTEXT_MGR ||
         cmd == BINDER_SET_CONTEXT_MGR_EXT) {
+        fprintf(g_log, "  binder: SET_CONTEXT_MGR%s attempt by pid %d "
+                "(tgid %d) domain %d\n",
+                cmd == BINDER_SET_CONTEXT_MGR_EXT ? "_EXT" : "",
+                req->pid, t->tgid, domain);
         if (g_ctx_mgr[domain] && g_ctx_mgr[domain] != t->tgid) {
             fprintf(g_log, "  binder: SET_CONTEXT_MGR domain %d by %d "
                     "refused, held by %d\n", domain, t->tgid,
@@ -3291,7 +3340,7 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
         return;
     }
     if (cmd == BINDER_SET_MAX_THREADS) {
-        size_t v = 0;
+        uint32_t v = 0;
         if (arg) child_read(req->pid, arg, &v, sizeof(v));
         p->max_threads = (int)v;
         fprintf(g_log, "  binder: pid %d max_threads=%d\n", t->tgid,
@@ -3299,8 +3348,40 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
         respond(nfd, req, 0, 0, 0);
         return;
     }
-    if (cmd == IOC(IOC_WRITE, 'b', 16, 4)) {
-        /* BINDER_ENABLE_ONEWAY_SPAM_DETECTION: accept, ignore */
+    if (cmd == BINDER_ENABLE_ONEWAY_SPAM_DETECTION) {
+        respond(nfd, req, 0, 0, 0);
+        return;
+    }
+    if (cmd == BINDER_FREEZE) {
+        /* binder_freeze_info {u32 pid, enable, timeout_ms}: we never
+         * freeze guest processes; ack so callers do not retry. */
+        fprintf(g_log, "  binder: FREEZE by %d -> ack (no-op)\n",
+                t->tgid);
+        respond(nfd, req, 0, 0, 0);
+        return;
+    }
+    if (cmd == BINDER_GET_NODE_DEBUG_INFO) {
+        /* {u64 ptr, u64 cookie, u32 has_strong, u32 has_weak} */
+        uint32_t has[2] = { 1, 1 };
+        if (arg) child_write(req->pid, arg + 16, has, sizeof(has));
+        respond(nfd, req, 0, 0, 0);
+        return;
+    }
+    if (cmd == BINDER_GET_NODE_INFO_FOR_REF) {
+        /* {u32 handle, u32 strong, u32 weak, u32 reserved[3]} */
+        uint32_t handle = 0;
+        if (arg) child_read(req->pid, arg, &handle, 4);
+        struct bhandle *h = bhandle_lookup(p, handle);
+        uint32_t counts[2] = { h ? (uint32_t)h->strong : 0,
+                               h ? (uint32_t)h->weak : 0 };
+        if (arg) child_write(req->pid, arg + 4, counts, sizeof(counts));
+        respond(nfd, req, 0, 0, 0);
+        return;
+    }
+    if (cmd == BINDER_GET_EXTENDED_ERROR) {
+        /* {s32 id, u32 command, s32 param}: id 0 = no error */
+        int32_t zero[3] = { 0, 0, 0 };
+        if (arg) child_write(req->pid, arg, zero, sizeof(zero));
         respond(nfd, req, 0, 0, 0);
         return;
     }
@@ -3315,7 +3396,8 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
         return;
     }
     if (cmd != BINDER_WRITE_READ) {
-        fprintf(g_log, "  binder: unknown ioctl %#lx -> -EINVAL\n", cmd);
+        fprintf(g_log, "  binder: unknown ioctl %#lx by pid %d "
+                "(tgid %d) -> -EINVAL\n", cmd, req->pid, t->tgid);
         respond(nfd, req, 0, -EINVAL, 0);
         return;
     }
@@ -3336,6 +3418,13 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
         respond(nfd, req, 0, -EFAULT, 0);
         return;
     }
+    if (++p->wr_count <= 50 || p->wr_count % 1000 == 0)
+        fprintf(g_log, "  binder: WRITE_READ pid %d wr=%#llx "
+                "write=%lld read=%lld first_bc=%#x (#%ld)\n",
+                req->pid, (unsigned long long)arg,
+                (long long)wr.write_size, (long long)wr.read_size,
+                wr.write_size >= 4 ? *(uint32_t *)wbuf : 0,
+                p->wr_count);
     unsigned char *rbuf = malloc(wr.read_size ? wr.read_size : 1);
     size_t rused = 0;
     size_t wpos = 0;
@@ -3965,6 +4054,69 @@ static int status_to_rc(int status, pid_t pid, int is_initial) {
  * rewritten into the rootfs. /dev/socket/logdw{,r} is served by a
  * supervisor sink listener inside the rootfs that accepts and
  * discards: guest has no logd yet, and liblog must not loop. */
+/* Runtime property update (props section below): returns 1 if the
+ * prop existed in the area and was updated in place. */
+static int prop_update_runtime(const char *name, const char *value);
+
+/* Spin detector: per-(pid,syscall) counts over a window of
+ * notifications. The servicemanager spin on device (117k notifies
+ * in 2s, claim never logged) was invisible because repeated log
+ * lines are suppressed and stderr progress skips sched_yield; this
+ * report names the spinning pid/syscall/args every 10k notifies. */
+struct spin_ent { pid_t pid; int nr; long count; uint64_t a[3]; };
+static struct spin_ent g_spin[512];
+static long g_spin_window;
+static void spin_note(pid_t pid, int nr, const uint64_t *args) {
+    g_spin_window++;
+    for (int i = 0; i < 512; i++) {
+        if (g_spin[i].count && g_spin[i].pid == pid &&
+            g_spin[i].nr == nr) {
+            g_spin[i].count++;
+            return;
+        }
+        if (!g_spin[i].count) {
+            g_spin[i].pid = pid;
+            g_spin[i].nr = nr;
+            g_spin[i].count = 1;
+            g_spin[i].a[0] = args[0];
+            g_spin[i].a[1] = args[1];
+            g_spin[i].a[2] = args[2];
+            return;
+        }
+    }
+}
+static void spin_report(const char *why) {
+    if (!g_spin_window) return;
+    fprintf(stderr, "skernel: spin report (%s, %ld notifies):\n",
+            why, g_spin_window);
+    fprintf(g_log, "  spin report (%s, %ld notifies):\n",
+            why, g_spin_window);
+    for (int rank = 0; rank < 6; rank++) {
+        int best = -1;
+        for (int i = 0; i < 512; i++)
+            if (g_spin[i].count &&
+                (best < 0 || g_spin[i].count > g_spin[best].count))
+                best = i;
+        if (best < 0) break;
+        fprintf(stderr, "skernel:   pid %d %s x%ld args %#llx %#llx %#llx\n",
+                g_spin[best].pid, syscall_name(g_spin[best].nr),
+                g_spin[best].count,
+                (unsigned long long)g_spin[best].a[0],
+                (unsigned long long)g_spin[best].a[1],
+                (unsigned long long)g_spin[best].a[2]);
+        fprintf(g_log, "  spin: pid %d %s x%ld args %#llx %#llx %#llx\n",
+                g_spin[best].pid, syscall_name(g_spin[best].nr),
+                g_spin[best].count,
+                (unsigned long long)g_spin[best].a[0],
+                (unsigned long long)g_spin[best].a[1],
+                (unsigned long long)g_spin[best].a[2]);
+        g_spin[best].count = 0;
+    }
+    memset(g_spin, 0, sizeof(g_spin));
+    g_spin_window = 0;
+    fflush(g_log);
+}
+
 static int g_logdw_listen = -1;
 static int g_logdw_clients[32];
 static void logdw_sink_setup(void) {
@@ -3995,10 +4147,176 @@ static void logdw_sink_setup(void) {
 }
 static void logdw_sink_drain(void) {
     if (g_logdw_listen < 0) return;
-    char buf[8192];
-    while (recv(g_logdw_listen, buf, sizeof(buf), MSG_DONTWAIT) > 0)
-        ;
+    /* Guest logd packets: struct log_msg header (len u16, hdr_size
+     * u16, pid/tid/sec/nsec s32, lid/uid u32 = 28 bytes in current
+     * liblog, hdr_size says where payload starts), payload is
+     * priority byte + tag NUL + message NUL. Surface it: daemon
+     * LOG(ERROR) lines (e.g. servicemanager failing to become
+     * context manager) were previously discarded unseen. */
+    unsigned char buf[8192];
+    ssize_t n;
+    while ((n = recv(g_logdw_listen, buf, sizeof(buf),
+                     MSG_DONTWAIT)) > 0) {
+        if (n < 4) continue;
+        uint16_t hdr_size;
+        memcpy(&hdr_size, buf + 2, 2);
+        if (hdr_size < 20 || hdr_size >= n) hdr_size = 28;
+        if (hdr_size >= n) continue;
+        int32_t pid = 0, tid = 0;
+        memcpy(&pid, buf + 4, 4);
+        memcpy(&tid, buf + 8, 4);
+        const unsigned char *pl = buf + hdr_size;
+        size_t plen = n - hdr_size;
+        int prio = pl[0];
+        const char *tag = (const char *)pl + 1;
+        size_t taglen = strnlen(tag, plen - 1);
+        const char *msg = tag + taglen + 1;
+        size_t msglen = (size_t)(pl + plen - (const unsigned char *)msg);
+        if ((ssize_t)msglen < 0) msglen = 0;
+        msglen = strnlen(msg, msglen);
+        const char *pname = prio == 2 ? "V" : prio == 3 ? "D" :
+            prio == 4 ? "I" : prio == 5 ? "W" : prio == 6 ? "E" :
+            prio == 7 ? "F" : "?";
+        fprintf(g_log, "  guestlog %s/%.*s (%d/%d): %.*s\n", pname,
+                (int)taglen, tag, pid, tid, (int)msglen, msg);
+        if (prio >= 5)
+            fprintf(stderr, "guestlog %s/%.*s (%d): %.*s\n", pname,
+                    (int)taglen, tag, pid, (int)msglen, msg);
+    }
+    fflush(g_log);
 }
+
+/* Fake property_service: guest property_set() connects to
+ * /dev/socket/property_service (rewritten into rootfs). Without a
+ * listener it fails ENOENT -- servicemanager sets
+ * servicemanager.ready itself, daemons set init.svc.* etc.
+ * Protocol: v1 PROP_MSG_SETPROP=1 {u32 cmd; char name[32];
+ * char value[92]} no reply; v2 PROP_MSG_SETPROP2=0x00020001
+ * {u32 cmd; u32 name_len; u32 value_len; name; value} (lens
+ * include NUL), reply s32 result. We advertise version 2 in props. */
+static int g_prop_listen = -1;
+static void prop_service_setup(void) {
+    char dir[PATH_MAX], path[PATH_MAX], tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s/dev", g_rootfs);
+    mkdir(tmp, 0755);
+    snprintf(dir, sizeof(dir), "%s/dev/socket", g_rootfs);
+    mkdir(dir, 0755);
+    snprintf(path, sizeof(path), "%s/property_service", dir);
+    unlink(path);
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (s < 0) return;
+    struct sockaddr_un un;
+    memset(&un, 0, sizeof(un));
+    un.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(un.sun_path)) { close(s); return; }
+    strcpy(un.sun_path, path);
+    if (bind(s, (struct sockaddr *)&un, sizeof(un)) < 0 ||
+        listen(s, 8) < 0) {
+        close(s);
+        return;
+    }
+    chmod(path, 0666);
+    g_prop_listen = s;
+}
+/* Pending property_service clients: the guest's write() is itself
+ * a seccomp notification, so data may not have arrived when we
+ * accept; keep clients across supervisor iterations and process
+ * when a full message lands (closing early gave guest SIGPIPE). */
+struct prop_client { int fd; unsigned char buf[1024]; size_t used; };
+static struct prop_client g_prop_clients[16];
+static void prop_client_process(struct prop_client *cl) {
+    unsigned char *buf = cl->buf;
+    size_t used = cl->used;
+    if (used < 4) return;
+    uint32_t cmd;
+    memcpy(&cmd, buf, 4);
+    char name[256] = "", value[512] = "";
+    int is_v2 = cmd == 0x00020001U;
+    if (cmd == 1 && used >= 4 + 32) {
+        snprintf(name, sizeof(name), "%.31s", buf + 4);
+        if (used > 4 + 32)
+            snprintf(value, sizeof(value), "%.91s", buf + 36);
+    } else if (is_v2 && used >= 12) {
+        uint32_t nl, vl;
+        memcpy(&nl, buf + 4, 4);
+        memcpy(&vl, buf + 8, 4);
+        if (nl > 255) nl = 255;
+        if (vl > 511) vl = 511;
+        if (12 + nl <= used) {
+            memcpy(name, buf + 12, nl);
+            name[nl] = 0;
+        }
+        if (12 + nl + vl <= used) {
+            memcpy(value, buf + 12 + nl, vl);
+            value[vl] = 0;
+        }
+    }
+    if (name[0]) {
+        int updated = prop_update_runtime(name, value);
+        fprintf(g_log, "  property_service: setprop %s=%s (%s)\n",
+                name, value,
+                updated ? "updated in area" : "not in area, acked only");
+        fprintf(stderr, "skernel: setprop %s=%s (%s)\n", name, value,
+                updated ? "updated" : "acked only");
+        fflush(g_log);
+    }
+    if (is_v2) {
+        int32_t result = 0;
+        ssize_t w = write(cl->fd, &result, 4);
+        (void)w;
+    }
+}
+static int prop_client_complete(struct prop_client *cl) {
+    if (cl->used < 4) return 0;
+    uint32_t cmd;
+    memcpy(&cmd, cl->buf, 4);
+    if (cmd == 1) return cl->used >= 4 + 32 + 92;
+    if (cmd == 0x00020001U) {
+        if (cl->used < 12) return 0;
+        uint32_t nl, vl;
+        memcpy(&nl, cl->buf + 4, 4);
+        memcpy(&vl, cl->buf + 8, 4);
+        return cl->used >= 12 + nl + vl;
+    }
+    return 1; /* unknown cmd: process/log and close */
+}
+static void prop_service_poll(void) {
+    if (g_prop_listen < 0) return;
+    for (;;) {
+        int c = accept4(g_prop_listen, NULL, NULL,
+                        SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (c < 0) break;
+        int placed = 0;
+        for (int i = 0; i < 16; i++)
+            if (!g_prop_clients[i].fd) {
+                g_prop_clients[i].fd = c;
+                g_prop_clients[i].used = 0;
+                placed = 1;
+                break;
+            }
+        if (!placed) close(c);
+    }
+    for (int i = 0; i < 16; i++) {
+        struct prop_client *cl = &g_prop_clients[i];
+        if (!cl->fd) continue;
+        ssize_t n = read(cl->fd, cl->buf + cl->used,
+                         sizeof(cl->buf) - cl->used);
+        if (n > 0) cl->used += n;
+        if (prop_client_complete(cl)) {
+            prop_client_process(cl);
+            close(cl->fd);
+            cl->fd = 0;
+            cl->used = 0;
+        } else if (n == 0) {
+            if (cl->used) prop_client_process(cl);
+            close(cl->fd);
+            cl->fd = 0;
+            cl->used = 0;
+        }
+        /* n<0 EAGAIN: wait for guest write notify to execute */
+    }
+}
+
 static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
                                   struct tracee *t, int is_bind) {
     struct sockaddr_un un;
@@ -4103,6 +4421,7 @@ static int supervise(int nfd, pid_t initial) {
         }
         binder_check_deaths(nfd);
         logdw_sink_drain();
+        prop_service_poll();
         struct pollfd pfd = { .fd = nfd, .events = POLLIN };
         int pr = poll(&pfd, 1, 200);
         if (pr < 0) {
@@ -4148,6 +4467,9 @@ static int supervise(int nfd, pid_t initial) {
         }
         notifies++;
         int nr = req.data.nr;
+        spin_note(req.pid, nr, (const uint64_t *)req.data.args);
+        if (notifies % 10000 == 0)
+            spin_report("window");
         struct tracee *t = get_tracee(req.pid);
         snprintf(last_syscall, sizeof(last_syscall), "%s (nr %d, pid %d)",
                  syscall_name(nr), nr, req.pid);
@@ -4227,10 +4549,15 @@ static int supervise(int nfd, pid_t initial) {
             int domain = 0;
             int kind = tracee_fd_kind(t, (int)req.data.args[0], &domain);
             if (kind == FDK_BINDER) {
-                fprintf(g_log, "  binder: close domain %d by %d\n",
-                        domain, t->tgid);
+                int remaining = tracee_count_fds(t, FDK_BINDER, domain);
+                fprintf(g_log, "  binder: close domain %d by %d "
+                        "(%d fd records)\n", domain, t->tgid, remaining);
                 tracee_forget_fd(t, (int)req.data.args[0]);
-                binder_proc_died(nfd, t->tgid);
+                /* Closing one dup must not kill the endpoint (or
+                 * clear a context-manager claim) while another fd
+                 * for the same domain is still open. */
+                if (remaining <= 1)
+                    binder_proc_died(nfd, t->tgid);
             } else if (kind != FDK_NORMAL) {
                 tracee_forget_fd(t, (int)req.data.args[0]);
             }
@@ -4609,7 +4936,8 @@ static void child_run(int sock, const char *guest_prog, char **guest_argv,
  * serial=len<<24, long (>=92) serial=1<<16 with offset at value[56].
  * One shared memfd for the session; every open ADDFDs a dup of it so
  * MAP_SHARED serial/futex state stays coherent across guest procs. */
-struct prop_entry { char *name; char *value; };
+struct prop_entry { char *name; char *value; uint32_t area_off; };
+static unsigned char *g_props_area_map; /* MAP_SHARED of memfd */
 static struct prop_entry *g_props;
 static int g_nprops, g_props_cap;
 static int g_props_memfd = -1;
@@ -4724,6 +5052,7 @@ static void trie_serialize(struct area_buf *b, struct trie *t) {
         struct prop_entry *p = &g_props[t->prop];
         size_t vlen = strlen(p->value), nlen = strlen(p->name);
         uint32_t poff = area_alloc(b, 4 + 92 + nlen + 1);
+        p->area_off = 128 + poff; /* prop_info offset in area */
         if (vlen < 92) {
             area_u32(b, poff, (uint32_t)vlen << 24);
             memcpy(b->data + poff + 4, p->value, vlen + 1);
@@ -4783,6 +5112,23 @@ static void props_init(void) {
      * is honest. hwservicemanager.ready likewise for HIDL clients. */
     prop_set("servicemanager.ready", "true", 1);
     prop_set("hwservicemanager.ready", "true", 1);
+    /* Placeholders for props daemons set at runtime via
+     * property_service: the area trie is fixed at startup, so a
+     * setprop for a name not present here can only be acked, not
+     * stored. Pre-seed the common ones (empty = unset-ish). */
+    const char *runtime_props[] = {
+        "sys.boot_completed", "dev.bootcomplete",
+        "init.svc.servicemanager", "init.svc.hwservicemanager",
+        "init.svc.surfaceflinger", "init.svc.zygote",
+        "init.svc.logd", "init.svc.installd", "init.svc.vold",
+        "init.svc.netd", "init.svc.audioserver",
+        "init.svc.cameraserver", "init.svc.media",
+        "init.svc.keystore2", "init.svc.gatekeeperd",
+        "sys.init.perf_lsm_hooks", "skernel.test", NULL
+    };
+    for (int i = 0; runtime_props[i]; i++)
+        if (!prop_get(runtime_props[i]))
+            prop_set(runtime_props[i], "", 1);
     if (g_nprops == 0) {
         fprintf(stderr, "skernel: no guest properties found in rootfs\n");
         return;
@@ -4814,6 +5160,9 @@ static void props_init(void) {
         off += n;
     }
     g_props_area_size = total;
+    g_props_area_map = mmap(NULL, total, PROT_READ | PROT_WRITE,
+                            MAP_SHARED, g_props_memfd, 0);
+    if (g_props_area_map == MAP_FAILED) g_props_area_map = NULL;
     fprintf(stderr, "skernel: guest properties: %d props, area %zu bytes\n",
             g_nprops, total);
     free(area);
@@ -4833,6 +5182,47 @@ static int props_serve(const char *guest_abs, int flags) {
     if (fd < 0) fd = dup(g_props_memfd);
     if (fd >= 0) lseek(fd, 0, SEEK_SET);
     return fd < 0 ? -errno : fd;
+}
+
+/* Update a prop in the shared area in place (property_service).
+ * Short values only; long-value props keep their long form.
+ * Serial protocol: dirty bit set while writing, then
+ * serial = len<<24 | counter; futex-wake waiters on the prop_info
+ * serial word and the area serial (shared page, so waking via our
+ * mapping wakes guest waiters on theirs). */
+static int prop_update_runtime(const char *name, const char *value) {
+    if (!g_props_area_map) return 0;
+    for (int i = 0; i < g_nprops; i++) {
+        if (strcmp(g_props[i].name, name)) continue;
+        if (!strncmp(name, "ro.", 3) && g_props[i].value[0])
+            return 0; /* ro.* set once */
+        size_t vlen = strlen(value);
+        if (vlen >= 92) return 0;
+        unsigned char *pi = g_props_area_map + g_props[i].area_off;
+        uint32_t serial;
+        memcpy(&serial, pi, 4);
+        if (serial & (1U << 16)) return 0; /* long value form */
+        uint32_t dirty = serial | 1U;
+        memcpy(pi, &dirty, 4);
+        __sync_synchronize();
+        memset(pi + 4, 0, 92);
+        memcpy(pi + 4, value, vlen + 1);
+        __sync_synchronize();
+        uint32_t counter = (serial & 0xffffffU) + 2;
+        uint32_t nserial = ((uint32_t)vlen << 24) | (counter & 0xffffffU);
+        memcpy(pi, &nserial, 4);
+        /* area serial bump + wakes */
+        uint32_t *area_serial = (uint32_t *)(g_props_area_map + 4);
+        __sync_fetch_and_add(area_serial, 1);
+        syscall(SYS_futex, pi, 1 /*FUTEX_WAKE*/, 0x7fffffff,
+                NULL, NULL, 0);
+        syscall(SYS_futex, area_serial, 1, 0x7fffffff,
+                NULL, NULL, 0);
+        free(g_props[i].value);
+        g_props[i].value = strdup(value);
+        return 1;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -4913,6 +5303,7 @@ int main(int argc, char **argv) {
 
     props_init();
     logdw_sink_setup();
+    prop_service_setup();
 
     int socks[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, socks) < 0) die("socketpair");

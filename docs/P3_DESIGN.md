@@ -268,3 +268,39 @@ it, kills it, `service list` again (registry resumes).
   no oneway spam detection, no `BR_FROZEN_REPLY`.
 - App-domain SELinux (APK) still untested; adb shell domain only.
 - P4 is the graphics path (SurfaceFlinger/HWC onto host Surface).
+
+## On-device iterations (2026-12-18, Edge 70)
+
+Raw binder protocol passed on device (`BINDER_TEST PASSED`, registry
+`service list` Found 0). Real guest servicemanager then exposed, in
+order: static ET_EXEC load collision (skernel now `-static-pie`),
+libbinder waiting on `servicemanager.ready` while logging to host
+logd (props synthesized, unix sockets rewritten into rootfs, logdw
+sink), missing bootstrap linker in bundle (added + loader interp
+fallback), `SET_CONTEXT_MGR_EXT` ioctl size 16 vs 24 (claim never
+matched), memfd binder fd always poll-ready (now supervisor-signaled
+eventfd, mmap intercepted to VA slot), and `BINDER_SET_MAX_THREADS`
+size 8 vs kernel UAPI `__u32` size 4 (`0x40046205`, every libbinder
+process got -EINVAL; fixed, all binder ioctls audited vs UAPI incl.
+FREEZE/GET_NODE_DEBUG_INFO/GET_NODE_INFO_FOR_REF/GET_EXTENDED_ERROR/
+ENABLE_ONEWAY_SPAM_DETECTION).
+
+Servicemanager still spun (~117k notifies in 2s) without a logged
+claim after those fixes, so diagnostics were added to make the next
+run self-explaining: spin detector (per-pid top syscall + args every
+10k notifies, stderr + log), guest logd packets parsed and surfaced
+(`guestlog E/<tag> (pid): msg`, WARN+ also to stderr), every binder
+ioctl logged with pid (WRITE_READ rate-limited per proc), claim
+attempts logged, unknown ioctls logged with pid. Also implemented:
+fake `property_service` socket (v1/v2 setprop, updates prop_area in
+place + futex wake; pre-seeded runtime props incl. `init.svc.*`,
+`sys.boot_completed`; unknown names acked only), close of one binder
+fd dup no longer kills the endpoint/claim while another remains,
+and routing checks target liveness first (claimer killed+reaped by
+guest parent no longer hangs clients; registry resumes).
+
+`binder_test` now also covers a servicemanager-shaped claimer
+(main thread epoll Looper + flush-only WRITE_READ, threadpool
+thread answering listServices via handle 0 with secctx delivery,
+registry resume after claimer death), property_service setprop, and
+logdw datagram. VM: BINDER_TEST PASSED repeatedly (10/10).
