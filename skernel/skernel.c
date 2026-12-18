@@ -1,5 +1,7 @@
-/* skernel P2 prototype: ELF loader + seccomp-notify supervisor with
- * execve re-entry, identity lies and path translation.
+/* skernel P3 prototype: ELF loader + seccomp-notify supervisor with
+ * execve re-entry, identity lies, path translation and a userspace
+ * binder shim (fake /dev/binder, transaction routing between guest
+ * processes, supervisor service registry; see docs/P3_DESIGN.md).
  *
  * Original code written for the skernel exploration (MIT tree). Runs
  * guest programs (Samsung stock userspace) from an extracted rootfs
@@ -46,6 +48,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -405,7 +408,12 @@ static int load_elf_raw(const char *host_path, struct loaded *out) {
     }
     out->base = bias;
     out->entry = bias + eh->e_entry;
-    out->phdr = bias + eh->e_phoff;
+    /* PT_PHDR if present, else first PT_LOAD vaddr + e_phoff
+     * (ET_EXEC static binaries: lo is 0x400000, not 0) */
+    out->phdr = bias + lo + eh->e_phoff;
+    for (int i = 0; i < eh->e_phnum; i++)
+        if (ph[i].p_type == PT_PHDR)
+            out->phdr = bias + ph[i].p_vaddr;
     out->phnum = eh->e_phnum;
     RS(__NR_munmap, (long)img, (long)len);
     return 0;
@@ -1470,26 +1478,76 @@ static void respond_continue(int nfd, struct seccomp_notif *req) {
     respond(nfd, req, 0, 0, SECCOMP_USER_NOTIF_FLAG_CONTINUE);
 }
 
-/* Per-tracee state: guest cwd/exe and fd->guest-path for dirfd ops. */
+/* Per-tracee state: guest cwd/exe and fd->guest-path for dirfd ops.
+ * req.pid from seccomp-notify is a TID; tgid is the process. */
 #define MAX_TRACEE_FDS 64
+enum fd_kind { FDK_NORMAL, FDK_BINDER, FDK_SELINUX_ACCESS,
+               FDK_SELINUX_CONTEXT };
 struct tracee {
-    pid_t pid;
+    pid_t pid;  /* tid */
+    pid_t tgid;
     char cwd[PATH_MAX];
     char exe[PATH_MAX];
-    struct { int fd; char path[PATH_MAX]; } fds[MAX_TRACEE_FDS];
+    struct { int fd; int kind; int domain; char path[PATH_MAX];
+             char selinux_resp[256]; } fds[MAX_TRACEE_FDS];
     int nfds;
     struct tracee *next;
 };
 static struct tracee *g_tracees;
 static char g_initial_exe[PATH_MAX] = "/system/bin/sh";
 
+static pid_t proc_tgid(pid_t tid) {
+    char path[64], buf[2048];
+    snprintf(path, sizeof(path), "/proc/%d/status", tid);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return tid;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return tid;
+    buf[n] = 0;
+    char *p = strstr(buf, "\nTgid:");
+    if (!p) return tid;
+    return (pid_t)atoi(p + 6);
+}
+static pid_t proc_ppid(pid_t pid) {
+    char path[64], buf[1024];
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    char *rp = strrchr(buf, ')');
+    if (!rp) return 0;
+    char state;
+    int ppid = 0;
+    if (sscanf(rp + 2, "%c %d", &state, &ppid) != 2) return 0;
+    return ppid;
+}
+
 static struct tracee *get_tracee(pid_t pid) {
     for (struct tracee *t = g_tracees; t; t = t->next)
         if (t->pid == pid) return t;
     struct tracee *t = calloc(1, sizeof(*t));
     t->pid = pid;
+    t->tgid = proc_tgid(pid);
     strcpy(t->cwd, "/");
     strcpy(t->exe, g_initial_exe);
+    /* Inherit fd map from parent process (fork inherits binder fd
+     * and friends; the endpoint is shared, like the real kernel's
+     * binder_proc behind an inherited fd). */
+    pid_t ppid = proc_ppid(t->tgid);
+    if (ppid > 0 && ppid != t->tgid) {
+        for (struct tracee *p = g_tracees; p; p = p->next) {
+            if (p->tgid == ppid && p->nfds > 0) {
+                memcpy(t->fds, p->fds, sizeof(t->fds));
+                t->nfds = p->nfds;
+                snprintf(t->cwd, sizeof(t->cwd), "%s", p->cwd);
+                break;
+            }
+        }
+    }
     /* Inherit cwd/exe from the tracee's shared page (fork copies it,
      * exec handler updates exe, supervisor updates cwd on chdir). */
     if (g_shared) {
@@ -1504,14 +1562,21 @@ static struct tracee *get_tracee(pid_t pid) {
     g_tracees = t;
     return t;
 }
-static void tracee_record_fd(struct tracee *t, int fd, const char *guest) {
+static void tracee_record_fd_kind(struct tracee *t, int fd,
+                                  const char *guest, int kind, int domain) {
     for (int i = 0; i < t->nfds; i++)
         if (t->fds[i].fd == fd) {
             snprintf(t->fds[i].path, PATH_MAX, "%s", guest);
+            t->fds[i].kind = kind;
+            t->fds[i].domain = domain;
+            t->fds[i].selinux_resp[0] = 0;
             return;
         }
     if (t->nfds < MAX_TRACEE_FDS) {
         t->fds[t->nfds].fd = fd;
+        t->fds[t->nfds].kind = kind;
+        t->fds[t->nfds].domain = domain;
+        t->fds[t->nfds].selinux_resp[0] = 0;
         snprintf(t->fds[t->nfds].path, PATH_MAX, "%s", guest);
         t->nfds++;
     }
@@ -1520,6 +1585,29 @@ static const char *tracee_fd_path(struct tracee *t, int fd) {
     for (int i = 0; i < t->nfds; i++)
         if (t->fds[i].fd == fd) return t->fds[i].path;
     return NULL;
+}
+/* fd record for (tgid, fd): threads share the process fd table, but
+ * tracees are per-tid, so search siblings too. */
+static int tracee_fd_kind(struct tracee *t, int fd, int *domain) {
+    for (struct tracee *s = g_tracees; s; s = s->next) {
+        if (s->tgid != t->tgid) continue;
+        for (int i = 0; i < s->nfds; i++)
+            if (s->fds[i].fd == fd) {
+                if (domain) *domain = s->fds[i].domain;
+                return s->fds[i].kind;
+            }
+    }
+    return FDK_NORMAL;
+}
+static void tracee_forget_fd(struct tracee *t, int fd) {
+    for (struct tracee *s = g_tracees; s; s = s->next) {
+        if (s->tgid != t->tgid) continue;
+        for (int i = 0; i < s->nfds; i++)
+            if (s->fds[i].fd == fd) {
+                s->fds[i] = s->fds[--s->nfds];
+                i--;
+            }
+    }
 }
 static void tracee_sync_shared(struct tracee *t) {
     if (!g_shared) return;
@@ -1538,19 +1626,26 @@ static void tracee_push_cwd(struct tracee *t) {
 
 /* Classify a normalized guest absolute path. */
 enum path_class { PC_ROOTFS, PC_PASSTHROUGH, PC_BLOCKED, PC_PROPS,
-                  PC_FAKE_FILE };
+                  PC_FAKE_FILE, PC_BINDER };
 static const char *fake_file_content(const char *guest, char *buf, size_t cap,
-                                     struct tracee *t);
+                                     struct tracee *t, size_t *len_out);
+static int binder_domain_of(const char *guest) {
+    if (!strcmp(guest, "/dev/binder")) return 0;
+    if (!strcmp(guest, "/dev/hwbinder")) return 1;
+    if (!strcmp(guest, "/dev/vndbinder")) return 2;
+    return -1;
+}
 static enum path_class classify(const char *guest) {
     if (!strncmp(guest, "/dev/__properties__", 19) &&
         (guest[19] == 0 || guest[19] == '/'))
         return PC_PROPS;
-    if (!strcmp(guest, "/dev/kvm") || !strcmp(guest, "/dev/binder") ||
-        !strcmp(guest, "/dev/hwbinder") || !strcmp(guest, "/dev/vndbinder") ||
-        !strcmp(guest, "/dev/ashmem") || !strncmp(guest, "/dev/binderfs", 13))
-        return PC_BLOCKED; /* binder is P3; kvm never in sandbox */
+    if (binder_domain_of(guest) >= 0)
+        return PC_BINDER; /* P3 userspace binder shim */
+    if (!strcmp(guest, "/dev/kvm") || !strcmp(guest, "/dev/ashmem") ||
+        !strncmp(guest, "/dev/binderfs", 13))
+        return PC_BLOCKED; /* kvm/ashmem never in sandbox */
     char buf[512];
-    if (fake_file_content(guest, buf, sizeof(buf), NULL))
+    if (fake_file_content(guest, buf, sizeof(buf), NULL, NULL))
         return PC_FAKE_FILE;
     if (!strncmp(guest, "/proc/", 6) || !strcmp(guest, "/proc") ||
         !strncmp(guest, "/sys/", 5) || !strcmp(guest, "/sys") ||
@@ -1559,8 +1654,77 @@ static enum path_class classify(const char *guest) {
     return PC_ROOTFS;
 }
 
+/* Fake SELinux context: guest daemons must not see the host shell
+ * context (u:r:shell:s0 leak found in P2). su = permissive-ish root
+ * domain every guest process claims for now; per-service domains
+ * are a later consistency project. */
+#define FAKE_SELINUX_CONTEXT "u:r:su:s0"
+static int is_attr_current(const char *guest) {
+    /* /proc/{self,thread-self,<pid>}/attr/{current,exec,fscreate,
+     * keycreate,sockcreate,prev} */
+    if (strncmp(guest, "/proc/", 6)) return 0;
+    const char *p = guest + 6;
+    if (!strncmp(p, "self/", 5)) p += 5;
+    else if (!strncmp(p, "thread-self/", 12)) p += 12;
+    else {
+        if (!(*p >= '0' && *p <= '9')) return 0;
+        while (*p >= '0' && *p <= '9') p++;
+        if (*p != '/') return 0;
+        p++;
+    }
+    return !strncmp(p, "attr/", 5);
+}
+
 static const char *fake_file_content(const char *guest, char *buf, size_t cap,
-                                     struct tracee *t) {
+                                     struct tracee *t, size_t *len_out) {
+    if (len_out) *len_out = 0;
+    if (is_attr_current(guest)) {
+        snprintf(buf, cap, "%s", FAKE_SELINUX_CONTEXT);
+        if (len_out) *len_out = strlen(buf);
+        return buf;
+    }
+    if (!strcmp(guest, "/sys/fs/selinux/enforce")) {
+        snprintf(buf, cap, "1\n");
+        if (len_out) *len_out = strlen(buf);
+        return buf;
+    }
+    if (!strcmp(guest, "/sys/fs/selinux/status")) {
+        /* struct selinux_kernel_status: version, sequence,
+         * enforcing, policyload, deny_unknown (all u32) */
+        uint32_t st[5] = { 1, 1, 1, 1, 0 };
+        size_t n = sizeof(st) < cap ? sizeof(st) : cap;
+        memcpy(buf, st, n);
+        if (len_out) *len_out = n;
+        return buf;
+    }
+    if (!strncmp(guest, "/sys/fs/selinux/class/", 22)) {
+        /* libselinux class/perm discovery before writing to access:
+         * .../class/<class>/index and .../class/<class>/perms/<perm> */
+        snprintf(buf, cap, "1\n");
+        if (len_out) *len_out = strlen(buf);
+        return buf;
+    }
+    if (!strcmp(guest, "/sys/fs/selinux/policyvers") ||
+        !strcmp(guest, "/sys/fs/selinux/mls") ||
+        !strcmp(guest, "/sys/fs/selinux/deny_unknown") ||
+        !strcmp(guest, "/sys/fs/selinux/reject_unknown") ||
+        !strcmp(guest, "/sys/fs/selinux/checkreqprot")) {
+        snprintf(buf, cap, "%s\n",
+                 strstr(guest, "policyvers") ? "33" :
+                 strstr(guest, "mls") ? "1" : "0");
+        if (len_out) *len_out = strlen(buf);
+        return buf;
+    }
+    if (!strcmp(guest, "/sys/fs/selinux/access") ||
+        !strcmp(guest, "/sys/fs/selinux/context") ||
+        !strcmp(guest, "/sys/fs/selinux/create") ||
+        !strcmp(guest, "/sys/fs/selinux/relabel") ||
+        !strcmp(guest, "/sys/fs/selinux/user")) {
+        /* write-then-read query files: served as special fds in
+         * handle_openat; content here only marks the class. */
+        buf[0] = 0;
+        return buf;
+    }
     if (!strcmp(guest, "/proc/cmdline")) {
         snprintf(buf, cap, "console=tty0 androidboot.hardware=qcom "
                  "androidboot.boot_devices=soc/1d84000.ufshc "
@@ -1669,10 +1833,26 @@ static int maybe_memfd(int fd, const char *guest_path, int flags) {
     return mfd;
 }
 
+/* Install fd into tracee via ADDFD (no SEND: syscall not completed
+ * yet). Returns guest fd number or -errno. newfd=0: lowest free. */
+static int install_fd_into(int nfd, struct seccomp_notif *req, int srcfd,
+                           int newfd, int cloexec) {
+    struct seccomp_notif_addfd addfd;
+    memset(&addfd, 0, sizeof(addfd));
+    addfd.id = req->id;
+    addfd.flags = 0;
+    addfd.srcfd = srcfd;
+    addfd.newfd = newfd;
+    addfd.newfd_flags = cloexec ? O_CLOEXEC : 0;
+    int r = ioctl(nfd, SECCOMP_IOCTL_NOTIF_ADDFD, &addfd);
+    if (r < 0) return -errno;
+    return r;
+}
+
 /* Install fd into tracee via ADDFD+SEND (completes the syscall). */
-static void addfd_respond(int nfd, struct seccomp_notif *req,
-                          struct tracee *t, int fd, int flags,
-                          const char *guest_abs) {
+static void addfd_respond_kind(int nfd, struct seccomp_notif *req,
+                               struct tracee *t, int fd, int flags,
+                               const char *guest_abs, int kind, int domain) {
     struct seccomp_notif_addfd addfd;
     memset(&addfd, 0, sizeof(addfd));
     addfd.id = req->id;
@@ -1685,9 +1865,1520 @@ static void addfd_respond(int nfd, struct seccomp_notif *req,
         fprintf(g_log, "  ADDFD failed: %s\n", strerror(errno));
         respond(nfd, req, 0, -errno, 0);
     } else if (guest_abs) {
-        tracee_record_fd(t, r, guest_abs);
+        tracee_record_fd_kind(t, r, guest_abs, kind, domain);
     }
     close(fd);
+}
+static void addfd_respond(int nfd, struct seccomp_notif *req,
+                          struct tracee *t, int fd, int flags,
+                          const char *guest_abs) {
+    addfd_respond_kind(nfd, req, t, fd, flags, guest_abs, FDK_NORMAL, 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* P3: userspace binder shim                                           */
+/*                                                                     */
+/* /dev/binder|hwbinder|vndbinder opens return a memfd (mmap works,   */
+/* which libbinder requires; poll always reports ready, documented).  */
+/* ioctl(BINDER_WRITE_READ) is intercepted: BC_* commands are parsed  */
+/* by the supervisor, transactions are routed between guest           */
+/* processes as opaque parcels (bytes + offsets), flat_binder_object  */
+/* entries are translated node<->handle, fd objects are moved with    */
+/* pidfd_getfd + seccomp ADDFD into the receiver. A guest thread      */
+/* blocked waiting for work simply has its seccomp notification       */
+/* deferred -- the supervisor keeps serving other tracees and         */
+/* answers the ioctl when a transaction/reply/death event arrives.    */
+/* Handle 0: a guest process may claim context manager with           */
+/* BINDER_SET_CONTEXT_MGR (real servicemanager/hwservicemanager);     */
+/* until then the supervisor itself answers android.os.               */
+/* IServiceManager (add/get/check/list) for the binder domain.        */
+/* Parcel data is delivered into a per-process arena pre-mapped at a  */
+/* fixed VA before fork (COW), so BR_TRANSACTION buffer pointers are  */
+/* valid guest addresses; BC_FREE_BUFFER releases arena slots.        */
+/* ------------------------------------------------------------------ */
+
+#define BINDER_ARENA_BASE 0x6000000000ULL
+#define BINDER_ARENA_SIZE (4 * 1024 * 1024)
+static uintptr_t g_binder_arena = 0; /* VA in every guest process */
+
+#define IOC(dir, type, nr, size) \
+    (((unsigned)(dir) << 30) | ((unsigned)(size) << 16) | \
+     ((unsigned)(type) << 8) | (unsigned)(nr))
+#define IOC_NONE 0
+#define IOC_WRITE 1
+#define IOC_READ 2
+
+struct binder_write_read {
+    int64_t write_size;
+    int64_t write_consumed;
+    uint64_t write_buffer;
+    int64_t read_size;
+    int64_t read_consumed;
+    uint64_t read_buffer;
+};
+struct binder_txn_data {
+    union { uint32_t handle; uint64_t ptr; } target;
+    uint64_t cookie;
+    uint32_t code;
+    uint32_t flags;
+    int32_t sender_pid;
+    uint32_t sender_euid;
+    uint64_t data_size;
+    uint64_t offsets_size;
+    union {
+        struct { uint64_t buffer; uint64_t offsets; } ptr;
+        uint8_t buf[16];
+    } data;
+};
+struct binder_ptr_cookie { uint64_t ptr; uint64_t cookie; };
+struct binder_pri_desc { int32_t priority; uint32_t desc; };
+struct flat_binder_object {
+    uint32_t type;
+    uint32_t flags;
+    union { uint64_t binder; uint32_t handle; } u;
+    uint64_t cookie;
+};
+struct binder_fd_object {
+    uint32_t type;
+    uint32_t pad_flags;
+    uint32_t fd;
+    uint32_t pad;
+    uint64_t cookie;
+};
+
+#define BINDER_WRITE_READ IOC(3, 'b', 1, sizeof(struct binder_write_read))
+#define BINDER_SET_IDLE_TIMEOUT IOC(IOC_WRITE, 'b', 3, 8)
+#define BINDER_SET_MAX_THREADS IOC(IOC_WRITE, 'b', 5, 8)
+#define BINDER_SET_IDLE_PRIORITY IOC(IOC_WRITE, 'b', 6, 4)
+#define BINDER_SET_CONTEXT_MGR IOC(IOC_WRITE, 'b', 7, 4)
+#define BINDER_THREAD_EXIT IOC(IOC_WRITE, 'b', 8, 4)
+#define BINDER_VERSION IOC(3, 'b', 9, 4)
+#define BINDER_SET_CONTEXT_MGR_EXT IOC(IOC_WRITE, 'b', 13, 16)
+#define BINDER_PROTOCOL_VERSION 8
+
+#define BC_TRANSACTION IOC(IOC_WRITE, 'c', 0, sizeof(struct binder_txn_data))
+#define BC_REPLY IOC(IOC_WRITE, 'c', 1, sizeof(struct binder_txn_data))
+#define BC_ACQUIRE_RESULT IOC(IOC_WRITE, 'c', 2, 4)
+#define BC_FREE_BUFFER IOC(IOC_WRITE, 'c', 3, 8)
+#define BC_INCREFS IOC(IOC_WRITE, 'c', 4, 4)
+#define BC_ACQUIRE IOC(IOC_WRITE, 'c', 5, 4)
+#define BC_RELEASE IOC(IOC_WRITE, 'c', 6, 4)
+#define BC_DECREFS IOC(IOC_WRITE, 'c', 7, 4)
+#define BC_INCREFS_DONE IOC(IOC_WRITE, 'c', 8, sizeof(struct binder_ptr_cookie))
+#define BC_ACQUIRE_DONE IOC(IOC_WRITE, 'c', 9, sizeof(struct binder_ptr_cookie))
+#define BC_ATTEMPT_ACQUIRE IOC(IOC_WRITE, 'c', 10, sizeof(struct binder_pri_desc))
+#define BC_REGISTER_LOOPER IOC(IOC_WRITE, 'c', 11, 0)
+#define BC_ENTER_LOOPER IOC(IOC_WRITE, 'c', 12, 0)
+#define BC_EXIT_LOOPER IOC(IOC_WRITE, 'c', 13, 0)
+#define BC_REQUEST_DEATH_NOTIFICATION \
+    IOC(IOC_WRITE, 'c', 14, sizeof(struct binder_ptr_cookie))
+#define BC_CLEAR_DEATH_NOTIFICATION \
+    IOC(IOC_WRITE, 'c', 15, sizeof(struct binder_ptr_cookie))
+#define BC_DEAD_BINDER_DONE IOC(IOC_WRITE, 'c', 16, 8)
+#define BC_TRANSACTION_SG IOC(IOC_WRITE, 'c', 17, sizeof(struct binder_txn_data) + 8)
+#define BC_REPLY_SG IOC(IOC_WRITE, 'c', 18, sizeof(struct binder_txn_data) + 8)
+
+#define BR_ERROR IOC(IOC_READ, 'r', 0, 4)
+#define BR_OK IOC(IOC_READ, 'r', 1, 0)
+#define BR_TRANSACTION IOC(IOC_READ, 'r', 2, sizeof(struct binder_txn_data))
+#define BR_REPLY IOC(IOC_READ, 'r', 3, sizeof(struct binder_txn_data))
+#define BR_ACQUIRE_RESULT IOC(IOC_READ, 'r', 4, 4)
+#define BR_DEAD_REPLY IOC(IOC_READ, 'r', 5, 0)
+#define BR_TRANSACTION_COMPLETE IOC(IOC_READ, 'r', 6, 0)
+#define BR_INCREFS IOC(IOC_READ, 'r', 7, sizeof(struct binder_ptr_cookie))
+#define BR_ACQUIRE IOC(IOC_READ, 'r', 8, sizeof(struct binder_ptr_cookie))
+#define BR_RELEASE IOC(IOC_READ, 'r', 9, sizeof(struct binder_ptr_cookie))
+#define BR_DECREFS IOC(IOC_READ, 'r', 10, sizeof(struct binder_ptr_cookie))
+#define BR_ATTEMPT_ACQUIRE IOC(IOC_READ, 'r', 11, sizeof(struct binder_pri_desc))
+#define BR_NOOP IOC(IOC_READ, 'r', 12, 0)
+#define BR_SPAWN_LOOPER IOC(IOC_READ, 'r', 13, 0)
+#define BR_FINISHED IOC(IOC_READ, 'r', 14, 0)
+#define BR_DEAD_BINDER IOC(IOC_READ, 'r', 15, 8)
+#define BR_CLEAR_DEATH_NOTIFICATION_DONE IOC(IOC_READ, 'r', 16, 8)
+#define BR_FAILED_REPLY IOC(IOC_READ, 'r', 17, 0)
+#define BR_FROZEN_REPLY IOC(IOC_READ, 'r', 18, 0)
+#define BR_TRANSACTION_SEC_CTX \
+    IOC(IOC_READ, 'r', 20, sizeof(struct binder_txn_data) + 8)
+#define FLAT_BINDER_FLAG_TXN_SECURITY_CTX 0x1000U
+
+#define BINDER_TYPE_BINDER 0x73622a85U
+#define BINDER_TYPE_WEAK_BINDER 0x77622a85U
+#define BINDER_TYPE_HANDLE 0x73682a85U
+#define BINDER_TYPE_WEAK_HANDLE 0x77682a85U
+#define BINDER_TYPE_FD 0x66642a85U
+#define BINDER_TYPE_FDA 0x66646185U
+#define BINDER_TYPE_PTR 0x70742a85U
+#define FLAT_BINDER_FLAG_ACCEPTS_FDS 0x100U
+#define TF_ONE_WAY 0x01U
+#define PING_TRANSACTION 0x5f504e47U
+#define INTERFACE_TRANSACTION 0x5f4e5446U
+
+struct bnode {
+    uint64_t id;
+    pid_t owner; /* tgid */
+    int domain;
+    uint64_t ptr, cookie;
+    int alive;
+    int want_secctx;
+    int strong_total, weak_total;
+    struct bnode *next;
+};
+struct bhandle {
+    uint32_t handle;
+    uint64_t node;
+    int strong, weak;
+    struct bhandle *next;
+};
+struct bdeath {
+    uint64_t node;
+    uint64_t cookie;
+    struct bdeath *next;
+};
+struct btxn {
+    uint64_t id;
+    int domain;
+    pid_t from_tgid, from_tid;
+    pid_t to_tgid, to_tid; /* to_tid!=0: reply for that thread */
+    uint64_t node;
+    uint64_t target_ptr, target_cookie;
+    uint32_t code, flags;
+    unsigned char *data;
+    size_t data_size;
+    uint64_t *offsets;
+    size_t offsets_size;
+    int is_reply;
+    int want_secctx;
+    int pre_transformed; /* supervisor parcel: objects already in
+                            receiver terms, do not translate */
+    struct btxn *next;
+};
+struct bcmd {
+    unsigned char *buf;
+    size_t len;
+    struct bcmd *next;
+};
+struct barena_alloc {
+    size_t offset, size;
+    int used;
+    struct barena_alloc *next;
+};
+struct bproc {
+    pid_t tgid;
+    int domain;
+    int alive;
+    int nonblock;
+    int max_threads;
+    int looper_threads;
+    int spawn_looper_pending;
+    uint32_t next_handle;
+    struct bhandle *handles;
+    struct bdeath *deaths;
+    struct btxn *queue_head, *queue_tail;
+    struct bcmd *cmd_head, *cmd_tail;
+    struct barena_alloc *arena;
+    struct bproc *next;
+};
+struct bwaiter {
+    struct seccomp_notif req;
+    pid_t tid, tgid;
+    int domain;
+    uint64_t wr_addr;
+    uint64_t read_buf;
+    size_t read_size;
+    struct bwaiter *next;
+};
+struct bthread {
+    pid_t tid;
+    uint64_t stack[16]; /* incoming sync txn ids awaiting BC_REPLY */
+    int depth;
+    int looper;
+    struct bthread *next;
+};
+struct bservice {
+    char name[160];
+    uint64_t node;
+    struct bservice *next;
+};
+struct bcallback {
+    char name[160];
+    uint64_t node;
+    struct bcallback *next;
+};
+
+static struct bnode *g_bnodes;
+static struct bproc *g_bprocs;
+static struct bwaiter *g_bwaiters;
+static struct bthread *g_bthreads;
+static struct bservice *g_bservices;
+static struct bcallback *g_bcallbacks;
+static pid_t g_ctx_mgr[3]; /* 0 = supervisor (domain 0) / none */
+static int g_ctx_mgr_secctx[3];
+static uint64_t g_next_node_id = 1;
+static uint64_t g_next_txn_id = 1;
+/* in-flight sync transactions, for BC_REPLY routing */
+static struct btxn *g_inflight;
+
+static struct bproc *bproc_get(pid_t tgid, int domain, int create) {
+    for (struct bproc *p = g_bprocs; p; p = p->next)
+        if (p->tgid == tgid && p->domain == domain) return p;
+    if (!create) return NULL;
+    struct bproc *p = calloc(1, sizeof(*p));
+    p->tgid = tgid;
+    p->domain = domain;
+    p->alive = 1;
+    p->next_handle = 1;
+    p->next = g_bprocs;
+    g_bprocs = p;
+    return p;
+}
+static struct bnode *bnode_by_id(uint64_t id) {
+    for (struct bnode *n = g_bnodes; n; n = n->next)
+        if (n->id == id) return n;
+    return NULL;
+}
+static struct bnode *bnode_get(pid_t owner, int domain, uint64_t ptr,
+                               uint64_t cookie, uint32_t flags) {
+    for (struct bnode *n = g_bnodes; n; n = n->next)
+        if (n->owner == owner && n->domain == domain && n->ptr == ptr &&
+            n->alive)
+            return n;
+    struct bnode *n = calloc(1, sizeof(*n));
+    n->id = g_next_node_id++;
+    n->owner = owner;
+    n->domain = domain;
+    n->ptr = ptr;
+    n->cookie = cookie;
+    n->alive = 1;
+    n->want_secctx = !!(flags & FLAT_BINDER_FLAG_TXN_SECURITY_CTX);
+    n->next = g_bnodes;
+    g_bnodes = n;
+    return n;
+}
+static struct bthread *bthread_get(pid_t tid) {
+    for (struct bthread *t = g_bthreads; t; t = t->next)
+        if (t->tid == tid) return t;
+    struct bthread *t = calloc(1, sizeof(*t));
+    t->tid = tid;
+    t->next = g_bthreads;
+    g_bthreads = t;
+    return t;
+}
+
+static void bproc_queue_cmd(struct bproc *p, const void *buf, size_t len) {
+    struct bcmd *c = malloc(sizeof(*c));
+    c->buf = malloc(len);
+    memcpy(c->buf, buf, len);
+    c->len = len;
+    c->next = NULL;
+    if (p->cmd_tail) p->cmd_tail->next = c;
+    else p->cmd_head = c;
+    p->cmd_tail = c;
+}
+static void bproc_queue_simple(struct bproc *p, uint32_t br) {
+    bproc_queue_cmd(p, &br, 4);
+}
+static void bproc_queue_ptr_cookie(struct bproc *p, uint32_t br,
+                                   uint64_t ptr, uint64_t cookie) {
+    unsigned char buf[4 + sizeof(struct binder_ptr_cookie)];
+    struct binder_ptr_cookie pc = { ptr, cookie };
+    memcpy(buf, &br, 4);
+    memcpy(buf + 4, &pc, sizeof(pc));
+    bproc_queue_cmd(p, buf, sizeof(buf));
+}
+static void bproc_queue_txn(struct bproc *p, struct btxn *txn) {
+    txn->next = NULL;
+    if (p->queue_tail) p->queue_tail->next = txn;
+    else p->queue_head = txn;
+    p->queue_tail = txn;
+}
+
+/* Arena allocator (supervisor-side bookkeeping per process). */
+static size_t barena_alloc(struct bproc *p, size_t size) {
+    size = (size + 7) & ~(size_t)7;
+    if (size == 0) size = 8;
+    for (struct barena_alloc *a = p->arena; a; a = a->next) {
+        if (!a->used && a->size >= size) {
+            a->used = 1;
+            return a->offset;
+        }
+    }
+    size_t off = 0;
+    for (struct barena_alloc *a = p->arena; a; a = a->next)
+        if (a->offset + a->size > off) off = a->offset + a->size;
+    if (off + size > BINDER_ARENA_SIZE) return (size_t)-1;
+    struct barena_alloc *a = calloc(1, sizeof(*a));
+    a->offset = off;
+    a->size = size;
+    a->used = 1;
+    a->next = p->arena;
+    p->arena = a;
+    return off;
+}
+static void barena_free(struct bproc *p, uint64_t guest_ptr) {
+    if (!g_binder_arena || guest_ptr < g_binder_arena ||
+        guest_ptr >= g_binder_arena + BINDER_ARENA_SIZE)
+        return;
+    size_t off = guest_ptr - g_binder_arena;
+    for (struct barena_alloc *a = p->arena; a; a = a->next)
+        if (a->offset == off) a->used = 0;
+}
+
+/* Get or create receiver handle for node. On first creation, queue
+ * BR_INCREFS/BR_ACQUIRE to the owner like the kernel does. */
+static uint32_t bhandle_for(struct bproc *p, struct bnode *node) {
+    for (struct bhandle *h = p->handles; h; h = h->next)
+        if (h->node == node->id) return h->handle;
+    struct bhandle *h = calloc(1, sizeof(*h));
+    h->handle = p->next_handle++;
+    h->node = node->id;
+    h->next = p->handles;
+    p->handles = h;
+    if (node->owner != p->tgid) {
+        struct bproc *owner = bproc_get(node->owner, node->domain, 0);
+        if (owner && owner->alive) {
+            bproc_queue_ptr_cookie(owner, BR_INCREFS, node->ptr,
+                                   node->cookie);
+            bproc_queue_ptr_cookie(owner, BR_ACQUIRE, node->ptr,
+                                   node->cookie);
+        }
+    }
+    return h->handle;
+}
+static struct bhandle *bhandle_lookup(struct bproc *p, uint32_t handle) {
+    for (struct bhandle *h = p->handles; h; h = h->next)
+        if (h->handle == handle) return h;
+    return NULL;
+}
+
+static int pidfd_getfd_from(pid_t pid, int fd) {
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+#ifndef SYS_pidfd_getfd
+#define SYS_pidfd_getfd 438
+#endif
+    int pidfd = syscall(SYS_pidfd_open, pid, 0);
+    if (pidfd < 0) return -errno;
+    int r = syscall(SYS_pidfd_getfd, pidfd, fd, 0);
+    int e = errno;
+    close(pidfd);
+    return r < 0 ? -e : r;
+}
+
+/* Forward declarations for delivery/wake. */
+static void binder_try_deliver(int nfd, struct bproc *p);
+static void binder_proc_died(int nfd, pid_t tgid);
+
+/* Transform parcel objects for receiver; installs fds into receiver
+ * via its pending notify req. data/offsets are supervisor copies. */
+static void binder_transform_parcel(int nfd, struct bwaiter *w,
+                                    struct bproc *to, struct btxn *txn) {
+    size_t noff = txn->offsets_size / sizeof(uint64_t);
+    for (size_t i = 0; i < noff; i++) {
+        uint64_t off = txn->offsets[i];
+        if (off + 4 > txn->data_size) continue;
+        uint32_t type;
+        memcpy(&type, txn->data + off, 4);
+        if ((type == BINDER_TYPE_BINDER || type == BINDER_TYPE_WEAK_BINDER) &&
+            off + sizeof(struct flat_binder_object) <= txn->data_size) {
+            struct flat_binder_object *o =
+                (struct flat_binder_object *)(txn->data + off);
+            if (o->u.binder == 0) continue; /* null binder */
+            struct bnode *node = bnode_get(txn->from_tgid, txn->domain,
+                                           o->u.binder, o->cookie, o->flags);
+            if (to->tgid == txn->from_tgid) continue; /* back to owner */
+            uint32_t handle = bhandle_for(to, node);
+            o->type = type == BINDER_TYPE_BINDER ? BINDER_TYPE_HANDLE
+                                                 : BINDER_TYPE_WEAK_HANDLE;
+            o->u.handle = handle;
+            o->cookie = 0;
+        } else if ((type == BINDER_TYPE_HANDLE ||
+                    type == BINDER_TYPE_WEAK_HANDLE) &&
+                   off + sizeof(struct flat_binder_object) <= txn->data_size) {
+            struct flat_binder_object *o =
+                (struct flat_binder_object *)(txn->data + off);
+            struct bproc *from = bproc_get(txn->from_tgid, txn->domain, 0);
+            struct bhandle *h = from ? bhandle_lookup(from, o->u.handle)
+                                     : NULL;
+            struct bnode *node = h ? bnode_by_id(h->node) : NULL;
+            if (!node) {
+                o->type = BINDER_TYPE_BINDER;
+                o->u.binder = 0;
+                o->cookie = 0;
+                continue;
+            }
+            if (node->owner == to->tgid) {
+                /* sending a handle back to its owner: becomes the
+                 * local binder object again */
+                o->type = type == BINDER_TYPE_HANDLE ? BINDER_TYPE_BINDER
+                                                     : BINDER_TYPE_WEAK_BINDER;
+                o->u.binder = node->ptr;
+                o->cookie = node->cookie;
+            } else {
+                o->u.handle = bhandle_for(to, node);
+                o->cookie = 0;
+            }
+        } else if (type == BINDER_TYPE_FD &&
+                   off + sizeof(struct binder_fd_object) <= txn->data_size) {
+            struct binder_fd_object *o =
+                (struct binder_fd_object *)(txn->data + off);
+            int sfd = pidfd_getfd_from(txn->from_tgid, (int)o->fd);
+            if (sfd < 0) {
+                fprintf(g_log, "  binder: pidfd_getfd(%d,%u): %s\n",
+                        txn->from_tgid, o->fd, strerror(-sfd));
+                o->fd = (uint32_t)-1;
+                continue;
+            }
+            int gfd = install_fd_into(nfd, &w->req, sfd, 0, 0);
+            close(sfd);
+            if (gfd < 0) {
+                fprintf(g_log, "  binder: ADDFD into %d: %s\n",
+                        to->tgid, strerror(-gfd));
+                o->fd = (uint32_t)-1;
+            } else {
+                fprintf(g_log, "  binder: fd %u (%d) -> %d (%d)\n",
+                        o->fd, txn->from_tgid, gfd, to->tgid);
+                o->fd = (uint32_t)gfd;
+            }
+        } else if (type == BINDER_TYPE_FDA) {
+            fprintf(g_log, "  binder: FDA object not translated (P3)\n");
+        }
+    }
+}
+
+/* Build one BR_TRANSACTION/BR_REPLY command into out buffer.
+ * Returns length, or 0 if it does not fit / arena exhausted. */
+static size_t binder_build_txn_cmd(int nfd, struct bwaiter *w,
+                                   struct bproc *to, struct btxn *txn,
+                                   unsigned char *out, size_t cap) {
+    int secctx = txn->want_secctx && !txn->is_reply;
+    size_t need = 4 + sizeof(struct binder_txn_data) + (secctx ? 8 : 0);
+    if (need > cap) return 0;
+    if (!txn->pre_transformed)
+        binder_transform_parcel(nfd, w, to, txn);
+    size_t total = txn->data_size + txn->offsets_size +
+                   (secctx ? sizeof(FAKE_SELINUX_CONTEXT) : 0);
+    size_t aoff = barena_alloc(to, total ? total : 8);
+    if (aoff == (size_t)-1) {
+        fprintf(g_log, "  binder: arena exhausted for pid %d\n", to->tgid);
+        return 0;
+    }
+    uintptr_t buf_addr = g_binder_arena + aoff;
+    if (txn->data_size &&
+        child_write(to->tgid, buf_addr, txn->data, txn->data_size) < 0)
+        return 0;
+    if (txn->offsets_size &&
+        child_write(to->tgid, buf_addr + txn->data_size, txn->offsets,
+                    txn->offsets_size) < 0)
+        return 0;
+    if (secctx)
+        child_write(to->tgid,
+                    buf_addr + txn->data_size + txn->offsets_size,
+                    FAKE_SELINUX_CONTEXT, sizeof(FAKE_SELINUX_CONTEXT));
+    uint32_t br = txn->is_reply ? BR_REPLY
+                  : secctx      ? BR_TRANSACTION_SEC_CTX
+                                : BR_TRANSACTION;
+    struct binder_txn_data tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.target.ptr = txn->is_reply ? 0 : txn->target_ptr;
+    tr.cookie = txn->is_reply ? 0 : txn->target_cookie;
+    tr.code = txn->code;
+    tr.flags = txn->flags;
+    tr.sender_pid = txn->from_tgid;
+    tr.sender_euid = g_uid;
+    tr.data_size = txn->data_size;
+    tr.offsets_size = txn->offsets_size;
+    tr.data.ptr.buffer = buf_addr;
+    tr.data.ptr.offsets = buf_addr + txn->data_size;
+    memcpy(out, &br, 4);
+    memcpy(out + 4, &tr, sizeof(tr));
+    if (secctx) {
+        uint64_t ctx_addr = buf_addr + txn->data_size + txn->offsets_size;
+        memcpy(out + 4 + sizeof(tr), &ctx_addr, 8);
+    }
+    if (!txn->is_reply && !(txn->flags & TF_ONE_WAY)) {
+        struct bthread *th = bthread_get(w->tid);
+        if (th->depth < 16) th->stack[th->depth++] = txn->id;
+    }
+    fprintf(g_log, "  binder: deliver %s code=%u %d -> %d (%zu bytes)\n",
+            txn->is_reply ? "BR_REPLY" : "BR_TRANSACTION", txn->code,
+            txn->from_tgid, to->tgid, txn->data_size);
+    return need;
+}
+
+static void btxn_free(struct btxn *txn) {
+    free(txn->data);
+    free(txn->offsets);
+    free(txn);
+}
+
+/* Wake one waiter of proc p if there is anything to deliver. */
+static void binder_try_deliver(int nfd, struct bproc *p) {
+    if (!p || !p->alive) return;
+    if (!p->cmd_head && !p->queue_head && !p->spawn_looper_pending)
+        return;
+    /* pick waiter: reply-targeted first, then any */
+    struct bwaiter *chosen = NULL;
+    for (struct bwaiter *w = g_bwaiters; w; w = w->next) {
+        if (w->tgid != p->tgid || w->domain != p->domain) continue;
+        if (p->queue_head && p->queue_head->to_tid &&
+            w->tid != p->queue_head->to_tid)
+            continue;
+        chosen = w;
+        break;
+    }
+    if (!chosen) {
+        /* Nobody waiting: ask for a looper thread next time a thread
+         * of this process reads, if it may spawn more. */
+        if (p->queue_head && p->max_threads > p->looper_threads)
+            p->spawn_looper_pending = 1;
+        return;
+    }
+    unsigned char *out = malloc(chosen->read_size ? chosen->read_size : 1);
+    size_t used = 0;
+    if (p->spawn_looper_pending && used + 4 <= chosen->read_size) {
+        uint32_t br = BR_SPAWN_LOOPER;
+        memcpy(out + used, &br, 4);
+        used += 4;
+        p->spawn_looper_pending = 0;
+    }
+    while (p->cmd_head && used + p->cmd_head->len <= chosen->read_size) {
+        struct bcmd *c = p->cmd_head;
+        memcpy(out + used, c->buf, c->len);
+        used += c->len;
+        p->cmd_head = c->next;
+        if (!p->cmd_head) p->cmd_tail = NULL;
+        free(c->buf);
+        free(c);
+    }
+    if (p->queue_head &&
+        (!p->queue_head->to_tid || p->queue_head->to_tid == chosen->tid)) {
+        struct btxn *txn = p->queue_head;
+        size_t n = binder_build_txn_cmd(nfd, chosen, p, txn, out + used,
+                                        chosen->read_size - used);
+        if (n > 0) {
+            used += n;
+            p->queue_head = txn->next;
+            if (!p->queue_head) p->queue_tail = NULL;
+            btxn_free(txn);
+        }
+    }
+    if (used == 0) {
+        free(out);
+        return;
+    }
+    /* write read buffer + update write_read struct, then answer */
+    struct binder_write_read wr;
+    if (child_read(chosen->tid, chosen->wr_addr, &wr, sizeof(wr)) ==
+            (ssize_t)sizeof(wr)) {
+        wr.read_consumed = used;
+        child_write(chosen->tid, chosen->wr_addr, &wr, sizeof(wr));
+    }
+    child_write(chosen->tid, chosen->read_buf, out, used);
+    free(out);
+    /* unlink waiter before responding */
+    struct bwaiter **pp = &g_bwaiters;
+    while (*pp && *pp != chosen) pp = &(*pp)->next;
+    if (*pp) *pp = chosen->next;
+    respond(nfd, &chosen->req, 0, 0, 0);
+    free(chosen);
+    /* more may be deliverable to other waiters */
+    binder_try_deliver(nfd, p);
+}
+
+/* --- supervisor IServiceManager (handle 0, binder domain) --------- */
+/* Parcel: interface token = i32 strictmode|0x80000000, i32 work
+ * source uid, i32 'SYST', String16 descriptor. String16: i32 len,
+ * utf16 chars + NUL, padded to 4. Reply: i32 exception (0 = none),
+ * then return value. Objects are not 8-aligned in parcels. */
+struct parcel_rd {
+    const unsigned char *data;
+    size_t size, pos;
+};
+static int32_t parcel_rd_i32(struct parcel_rd *r) {
+    if (r->pos + 4 > r->size) return 0;
+    int32_t v;
+    memcpy(&v, r->data + r->pos, 4);
+    r->pos += 4;
+    return v;
+}
+static int parcel_rd_string16(struct parcel_rd *r, char *out, size_t cap) {
+    int32_t len = parcel_rd_i32(r);
+    if (len < 0) { out[0] = 0; return -1; }
+    size_t bytes = ((size_t)(len + 1) * 2 + 3) & ~(size_t)3;
+    if (r->pos + bytes > r->size) return -1;
+    size_t n = 0;
+    for (int32_t i = 0; i < len && n + 1 < cap; i++) {
+        uint16_t c;
+        memcpy(&c, r->data + r->pos + i * 2, 2);
+        out[n++] = c < 128 ? (char)c : '?';
+    }
+    out[n] = 0;
+    r->pos += bytes;
+    return 0;
+}
+struct parcel_wr {
+    unsigned char *data;
+    size_t size, cap;
+    uint64_t offsets[8];
+    size_t noffsets;
+};
+static void parcel_wr_bytes(struct parcel_wr *w, const void *p, size_t n) {
+    if (w->size + n > w->cap) {
+        w->cap = (w->size + n) * 2 + 64;
+        w->data = realloc(w->data, w->cap);
+    }
+    memcpy(w->data + w->size, p, n);
+    w->size += n;
+}
+static void parcel_wr_i32(struct parcel_wr *w, int32_t v) {
+    parcel_wr_bytes(w, &v, 4);
+}
+static void parcel_wr_string16(struct parcel_wr *w, const char *s) {
+    size_t len = strlen(s);
+    parcel_wr_i32(w, (int32_t)len);
+    size_t bytes = ((len + 1) * 2 + 3) & ~(size_t)3;
+    unsigned char *tmp = calloc(1, bytes);
+    for (size_t i = 0; i < len; i++) tmp[i * 2] = (unsigned char)s[i];
+    parcel_wr_bytes(w, tmp, bytes);
+    free(tmp);
+}
+static void parcel_wr_binder(struct parcel_wr *w, struct bnode *node,
+                             struct bproc *to) {
+    struct flat_binder_object o;
+    memset(&o, 0, sizeof(o));
+    if (!node) {
+        o.type = BINDER_TYPE_BINDER;
+        o.u.binder = 0;
+        o.cookie = 0;
+    } else if (node->owner == to->tgid) {
+        o.type = BINDER_TYPE_BINDER;
+        o.flags = FLAT_BINDER_FLAG_ACCEPTS_FDS;
+        o.u.binder = node->ptr;
+        o.cookie = node->cookie;
+    } else {
+        o.type = BINDER_TYPE_HANDLE;
+        o.flags = FLAT_BINDER_FLAG_ACCEPTS_FDS;
+        o.u.handle = bhandle_for(to, node);
+        o.cookie = 0;
+    }
+    if (w->noffsets < 8) w->offsets[w->noffsets++] = w->size;
+    parcel_wr_bytes(w, &o, sizeof(o));
+    /* trailing stability word (finishFlattenBinder): SYSTEM=12,
+     * 0 only for null; readers reject UNDECLARED non-null */
+    parcel_wr_i32(w, node ? 12 : 0);
+}
+
+static struct bservice *bservice_find(const char *name) {
+    for (struct bservice *s = g_bservices; s; s = s->next)
+        if (!strcmp(s->name, name)) return s;
+    return NULL;
+}
+
+/* Answer an IServiceManager transaction in the supervisor.
+ * Builds reply parcel into reply_txn (queued to sender). */
+static void binder_registry_txn(int nfd, struct bproc *from,
+                                struct btxn *txn) {
+    struct parcel_rd r = { txn->data, txn->data_size, 0 };
+    /* interface token */
+    (void)parcel_rd_i32(&r);
+    (void)parcel_rd_i32(&r);
+    (void)parcel_rd_i32(&r);
+    char iface[128] = "";
+    parcel_rd_string16(&r, iface, sizeof(iface));
+    struct parcel_wr w = { 0 };
+    parcel_wr_i32(&w, 0); /* no exception */
+    fprintf(g_log, "  binder: registry txn code=%u iface=%s from %d\n",
+            txn->code, iface, from->tgid);
+    if (txn->code == PING_TRANSACTION) {
+        w.size = 0; /* empty reply */
+    } else if (txn->code == INTERFACE_TRANSACTION) {
+        w.size = 0;
+        parcel_wr_string16(&w, "android.os.IServiceManager");
+    } else if (txn->code == 1 || txn->code == 2) {
+        /* getService / checkService(String) -> IBinder */
+        char name[160] = "";
+        parcel_rd_string16(&r, name, sizeof(name));
+        struct bservice *s = bservice_find(name);
+        struct bnode *node = s ? bnode_by_id(s->node) : NULL;
+        if (node && !node->alive) node = NULL;
+        fprintf(g_log, "  binder: %sService(%s) -> %s\n",
+                txn->code == 1 ? "get" : "check", name,
+                node ? "found" : "null");
+        parcel_wr_binder(&w, node, from);
+    } else if (txn->code == 3) {
+        /* addService(String, IBinder, boolean, int) -> void */
+        char name[160] = "";
+        parcel_rd_string16(&r, name, sizeof(name));
+        struct bnode *node = NULL;
+        if (txn->offsets_size >= sizeof(uint64_t)) {
+            uint64_t off = txn->offsets[0];
+            if (off + sizeof(struct flat_binder_object) <= txn->data_size) {
+                struct flat_binder_object o;
+                memcpy(&o, txn->data + off, sizeof(o));
+                if (o.type == BINDER_TYPE_BINDER && o.u.binder)
+                    node = bnode_get(from->tgid, 0, o.u.binder, o.cookie, o.flags);
+                else if (o.type == BINDER_TYPE_HANDLE) {
+                    struct bhandle *h = bhandle_lookup(from, o.u.handle);
+                    if (h) node = bnode_by_id(h->node);
+                }
+            }
+        }
+        if (node && name[0]) {
+            struct bservice *s = bservice_find(name);
+            if (!s) {
+                s = calloc(1, sizeof(*s));
+                snprintf(s->name, sizeof(s->name), "%s", name);
+                s->next = g_bservices;
+                g_bservices = s;
+            }
+            s->node = node->id;
+            fprintf(g_log, "  binder: addService(%s) owner %d\n", name,
+                    node->owner);
+            /* notify IServiceCallback registrants: onRegistration
+             * (code 1, oneway) */
+            for (struct bcallback *cb = g_bcallbacks; cb; cb = cb->next) {
+                if (strcmp(cb->name, name)) continue;
+                struct bnode *cbnode = bnode_by_id(cb->node);
+                if (!cbnode || !cbnode->alive) continue;
+                struct parcel_wr cw = { 0 };
+                parcel_wr_i32(&cw, (int32_t)0x80000000);
+                parcel_wr_i32(&cw, -1);
+                parcel_wr_i32(&cw, 0x53595354); /* 'SYST' */
+                parcel_wr_string16(&cw, "android.os.IServiceCallback");
+                parcel_wr_string16(&cw, name);
+                struct bproc *cbproc = bproc_get(cbnode->owner, 0, 0);
+                if (!cbproc) { free(cw.data); continue; }
+                parcel_wr_binder(&cw, node, cbproc);
+                struct btxn *ct = calloc(1, sizeof(*ct));
+                ct->id = g_next_txn_id++;
+                ct->domain = 0;
+                ct->from_tgid = 0;
+                ct->to_tgid = cbnode->owner;
+                ct->node = cbnode->id;
+                ct->target_ptr = cbnode->ptr;
+                ct->target_cookie = cbnode->cookie;
+                ct->code = 1;
+                ct->flags = TF_ONE_WAY;
+                ct->pre_transformed = 1;
+                ct->data = cw.data;
+                ct->data_size = cw.size;
+                ct->offsets_size = cw.noffsets * sizeof(uint64_t);
+                ct->offsets = malloc(ct->offsets_size ? ct->offsets_size : 8);
+                memcpy(ct->offsets, cw.offsets, ct->offsets_size);
+                bproc_queue_txn(cbproc, ct);
+                binder_try_deliver(nfd, cbproc);
+            }
+        }
+    } else if (txn->code == 4) {
+        /* listServices(int) -> String[] */
+        int count = 0;
+        for (struct bservice *s = g_bservices; s; s = s->next) {
+            struct bnode *node = bnode_by_id(s->node);
+            if (node && node->alive) count++;
+        }
+        parcel_wr_i32(&w, count);
+        for (struct bservice *s = g_bservices; s; s = s->next) {
+            struct bnode *node = bnode_by_id(s->node);
+            if (node && node->alive) parcel_wr_string16(&w, s->name);
+        }
+        fprintf(g_log, "  binder: listServices -> %d\n", count);
+    } else if (txn->code == 5 || txn->code == 6) {
+        /* register/unregisterForNotifications(String, callback) */
+        char name[160] = "";
+        parcel_rd_string16(&r, name, sizeof(name));
+        struct bnode *node = NULL;
+        if (txn->offsets_size >= sizeof(uint64_t)) {
+            uint64_t off = txn->offsets[0];
+            if (off + sizeof(struct flat_binder_object) <= txn->data_size) {
+                struct flat_binder_object o;
+                memcpy(&o, txn->data + off, sizeof(o));
+                if (o.type == BINDER_TYPE_BINDER && o.u.binder)
+                    node = bnode_get(from->tgid, 0, o.u.binder, o.cookie, o.flags);
+            }
+        }
+        if (txn->code == 5 && node) {
+            struct bcallback *cb = calloc(1, sizeof(*cb));
+            snprintf(cb->name, sizeof(cb->name), "%s", name);
+            cb->node = node->id;
+            cb->next = g_bcallbacks;
+            g_bcallbacks = cb;
+            /* if already registered, fire immediately */
+            struct bservice *s = bservice_find(name);
+            struct bnode *svc = s ? bnode_by_id(s->node) : NULL;
+            if (svc && svc->alive) {
+                struct parcel_wr cw = { 0 };
+                parcel_wr_i32(&cw, (int32_t)0x80000000);
+                parcel_wr_i32(&cw, -1);
+                parcel_wr_i32(&cw, 0x53595354);
+                parcel_wr_string16(&cw, "android.os.IServiceCallback");
+                parcel_wr_string16(&cw, name);
+                parcel_wr_binder(&cw, svc, from);
+                struct btxn *ct = calloc(1, sizeof(*ct));
+                ct->id = g_next_txn_id++;
+                ct->from_tgid = 0;
+                ct->to_tgid = from->tgid;
+                ct->node = node->id;
+                ct->target_ptr = node->ptr;
+                ct->target_cookie = node->cookie;
+                ct->code = 1;
+                ct->flags = TF_ONE_WAY;
+                ct->pre_transformed = 1;
+                ct->data = cw.data;
+                ct->data_size = cw.size;
+                ct->offsets_size = cw.noffsets * sizeof(uint64_t);
+                ct->offsets = malloc(ct->offsets_size ? ct->offsets_size : 8);
+                memcpy(ct->offsets, cw.offsets, ct->offsets_size);
+                bproc_queue_txn(from, ct);
+            }
+        }
+        fprintf(g_log, "  binder: %sForNotifications(%s)\n",
+                txn->code == 5 ? "register" : "unregister", name);
+    } else if (txn->code == 13) {
+        /* tryUnregisterService(String, IBinder) -> void */
+        char name[160] = "";
+        parcel_rd_string16(&r, name, sizeof(name));
+        struct bservice *s = bservice_find(name);
+        int removed = 0;
+        if (s) {
+            struct bservice **pp = &g_bservices;
+            while (*pp && *pp != s) pp = &(*pp)->next;
+            if (*pp) *pp = s->next;
+            free(s);
+            removed = 1;
+        }
+        (void)removed; /* void return: exception header only */
+    } else if (txn->code == 7) {
+        /* isDeclared(String) -> boolean: no VINTF declarations */
+        parcel_wr_i32(&w, 0);
+    } else if (txn->code == 8 || txn->code == 10) {
+        /* getDeclaredInstances/getUpdatableNames -> String[] empty */
+        parcel_wr_i32(&w, 0);
+    } else if (txn->code == 9) {
+        /* updatableViaApex(String) -> String null */
+        parcel_wr_i32(&w, -1);
+    } else if (txn->code == 11) {
+        /* getConnectionInfo(String) -> ConnectionInfo null */
+        parcel_wr_i32(&w, 0);
+    } else if (txn->code == 12) {
+        /* registerClientCallback(String, IBinder, callback) -> void */
+        fprintf(g_log, "  binder: registerClientCallback (acked)\n");
+    } else if (txn->code == 14) {
+        /* getServiceDebugInfo() -> ServiceDebugInfo[] */
+        int count = 0;
+        for (struct bservice *s = g_bservices; s; s = s->next) {
+            struct bnode *node = bnode_by_id(s->node);
+            if (node && node->alive) count++;
+        }
+        parcel_wr_i32(&w, count);
+        for (struct bservice *s = g_bservices; s; s = s->next) {
+            struct bnode *node = bnode_by_id(s->node);
+            if (!node || !node->alive) continue;
+            parcel_wr_i32(&w, node->owner);
+            parcel_wr_string16(&w, s->name);
+        }
+    } else {
+        fprintf(g_log, "  binder: registry unhandled code=%u\n", txn->code);
+        /* exception header only: caller sees empty-ish reply */
+    }
+    if (txn->flags & TF_ONE_WAY) {
+        free(w.data);
+        return;
+    }
+    struct btxn *reply = calloc(1, sizeof(*reply));
+    reply->id = g_next_txn_id++;
+    reply->domain = 0;
+    reply->from_tgid = 0;
+    reply->to_tgid = from->tgid;
+    reply->to_tid = txn->from_tid;
+    reply->code = txn->code;
+    reply->is_reply = 1;
+    reply->pre_transformed = 1;
+    reply->data = w.data;
+    reply->data_size = w.size;
+    reply->offsets_size = w.noffsets * sizeof(uint64_t);
+    reply->offsets = malloc(reply->offsets_size ? reply->offsets_size : 8);
+    memcpy(reply->offsets, w.offsets, reply->offsets_size);
+    bproc_queue_txn(from, reply);
+}
+
+/* Route a BC_TRANSACTION. Appends BR command(s) to out; returns
+ * bytes appended. */
+static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
+                               struct binder_txn_data *tr,
+                               unsigned char *out, size_t cap) {
+    struct btxn *txn = calloc(1, sizeof(*txn));
+    txn->id = g_next_txn_id++;
+    txn->domain = from->domain;
+    txn->from_tgid = from->tgid;
+    txn->from_tid = from_tid;
+    txn->code = tr->code;
+    txn->flags = tr->flags;
+    txn->data_size = tr->data_size;
+    txn->offsets_size = tr->offsets_size;
+    if (txn->data_size > 2 * 1024 * 1024 ||
+        txn->offsets_size > 64 * 1024) {
+        btxn_free(txn);
+        uint32_t br = BR_FAILED_REPLY;
+        if (cap >= 4) memcpy(out, &br, 4);
+        return cap >= 4 ? 4 : 0;
+    }
+    txn->data = malloc(txn->data_size ? txn->data_size : 1);
+    txn->offsets = malloc(txn->offsets_size ? txn->offsets_size : 8);
+    if ((txn->data_size &&
+         child_read(from_tid, tr->data.ptr.buffer, txn->data,
+                    txn->data_size) < 0) ||
+        (txn->offsets_size &&
+         child_read(from_tid, tr->data.ptr.offsets, txn->offsets,
+                    txn->offsets_size) < 0)) {
+        btxn_free(txn);
+        uint32_t br = BR_FAILED_REPLY;
+        if (cap >= 4) memcpy(out, &br, 4);
+        return cap >= 4 ? 4 : 0;
+    }
+    uint32_t handle = tr->target.handle;
+    fprintf(g_log, "  binder: BC_TRANSACTION handle=%u code=%u flags=%x "
+            "from %d/%d data=%zu off=%zu\n",
+            handle, tr->code, tr->flags, from->tgid, from_tid,
+            txn->data_size, txn->offsets_size);
+    if (handle == 0) {
+        pid_t mgr = g_ctx_mgr[from->domain];
+        if (mgr && mgr != from->tgid) {
+            struct bproc *to = bproc_get(mgr, from->domain, 0);
+            if (!to || !to->alive) goto dead;
+            txn->to_tgid = mgr;
+            txn->want_secctx = g_ctx_mgr_secctx[from->domain];
+            txn->target_ptr = 0; /* context object */
+            txn->target_cookie = 0;
+            if (!(txn->flags & TF_ONE_WAY)) {
+                txn->next = g_inflight;
+                g_inflight = txn;
+                /* queue a copy for delivery; inflight keeps routing
+                 * info, delivery frees its copy */
+                struct btxn *copy = malloc(sizeof(*copy));
+                *copy = *txn;
+                copy->data = malloc(txn->data_size ? txn->data_size : 1);
+                memcpy(copy->data, txn->data, txn->data_size);
+                copy->offsets = malloc(txn->offsets_size ? txn->offsets_size : 8);
+                memcpy(copy->offsets, txn->offsets, txn->offsets_size);
+                bproc_queue_txn(to, copy);
+            } else {
+                bproc_queue_txn(to, txn);
+            }
+            binder_try_deliver(nfd, to);
+            uint32_t br = BR_TRANSACTION_COMPLETE;
+            if (cap >= 4) memcpy(out, &br, 4);
+            return cap >= 4 ? 4 : 0;
+        }
+        if (from->domain == 0) {
+            binder_registry_txn(nfd, from, txn);
+            btxn_free(txn);
+            uint32_t br = BR_TRANSACTION_COMPLETE;
+            if (cap >= 4) memcpy(out, &br, 4);
+            return cap >= 4 ? 4 : 0;
+        }
+        goto dead;
+    }
+    {
+        struct bhandle *h = bhandle_lookup(from, handle);
+        struct bnode *node = h ? bnode_by_id(h->node) : NULL;
+        if (!node) {
+            btxn_free(txn);
+            uint32_t br = BR_FAILED_REPLY;
+            if (cap >= 4) memcpy(out, &br, 4);
+            return cap >= 4 ? 4 : 0;
+        }
+        if (!node->alive) goto dead;
+        struct bproc *to = bproc_get(node->owner, from->domain, 0);
+        if (!to || !to->alive) goto dead;
+        txn->to_tgid = node->owner;
+        txn->want_secctx = node->want_secctx;
+        txn->node = node->id;
+        txn->target_ptr = node->ptr;
+        txn->target_cookie = node->cookie;
+        if (!(txn->flags & TF_ONE_WAY)) {
+            struct btxn *copy = malloc(sizeof(*copy));
+            *copy = *txn;
+            copy->data = malloc(txn->data_size ? txn->data_size : 1);
+            memcpy(copy->data, txn->data, txn->data_size);
+            copy->offsets = malloc(txn->offsets_size ? txn->offsets_size : 8);
+            memcpy(copy->offsets, txn->offsets, txn->offsets_size);
+            txn->next = g_inflight;
+            g_inflight = txn;
+            bproc_queue_txn(to, copy);
+        } else {
+            bproc_queue_txn(to, txn);
+        }
+        binder_try_deliver(nfd, to);
+        uint32_t br = BR_TRANSACTION_COMPLETE;
+        if (cap >= 4) memcpy(out, &br, 4);
+        return cap >= 4 ? 4 : 0;
+    }
+dead:
+    btxn_free(txn);
+    {
+        uint32_t br = BR_DEAD_REPLY;
+        if (cap >= 4) memcpy(out, &br, 4);
+        return cap >= 4 ? 4 : 0;
+    }
+}
+
+/* BC_REPLY from a server thread. */
+static size_t binder_route_reply(int nfd, struct bproc *from, pid_t from_tid,
+                                 struct binder_txn_data *tr,
+                                 unsigned char *out, size_t cap) {
+    struct bthread *th = bthread_get(from_tid);
+    uint64_t txn_id = th->depth ? th->stack[--th->depth] : 0;
+    struct btxn **pp = &g_inflight;
+    struct btxn *orig = NULL;
+    while (*pp) {
+        if ((*pp)->id == txn_id) {
+            orig = *pp;
+            *pp = orig->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    if (!orig) {
+        fprintf(g_log, "  binder: BC_REPLY with no in-flight txn "
+                "(tid %d)\n", from_tid);
+        uint32_t br = BR_TRANSACTION_COMPLETE;
+        if (cap >= 4) memcpy(out, &br, 4);
+        return cap >= 4 ? 4 : 0;
+    }
+    struct btxn *reply = calloc(1, sizeof(*reply));
+    reply->id = g_next_txn_id++;
+    reply->domain = from->domain;
+    reply->from_tgid = from->tgid;
+    reply->from_tid = from_tid;
+    reply->to_tgid = orig->from_tgid;
+    reply->to_tid = orig->from_tid;
+    reply->code = orig->code;
+    reply->flags = tr->flags;
+    reply->is_reply = 1;
+    reply->data_size = tr->data_size;
+    reply->offsets_size = tr->offsets_size;
+    reply->data = malloc(reply->data_size ? reply->data_size : 1);
+    reply->offsets = malloc(reply->offsets_size ? reply->offsets_size : 8);
+    if (reply->data_size)
+        child_read(from_tid, tr->data.ptr.buffer, reply->data,
+                   reply->data_size);
+    if (reply->offsets_size)
+        child_read(from_tid, tr->data.ptr.offsets, reply->offsets,
+                   reply->offsets_size);
+    fprintf(g_log, "  binder: BC_REPLY %d -> %d/%d (%zu bytes)\n",
+            from->tgid, reply->to_tgid, reply->to_tid, reply->data_size);
+    struct bproc *to = bproc_get(reply->to_tgid, from->domain, 0);
+    btxn_free(orig);
+    if (to && to->alive) {
+        bproc_queue_txn(to, reply);
+        binder_try_deliver(nfd, to);
+    } else {
+        btxn_free(reply);
+    }
+    uint32_t br = BR_TRANSACTION_COMPLETE;
+    if (cap >= 4) memcpy(out, &br, 4);
+    return cap >= 4 ? 4 : 0;
+}
+
+static void binder_ref_change(int nfd, struct bproc *from, uint32_t handle,
+                              int strong_delta, int weak_delta) {
+    struct bhandle *h = bhandle_lookup(from, handle);
+    if (!h) return;
+    struct bnode *node = bnode_by_id(h->node);
+    h->strong += strong_delta;
+    h->weak += weak_delta;
+    if (!node || !node->alive) return;
+    int prev_strong = node->strong_total;
+    int prev_weak = node->weak_total;
+    node->strong_total += strong_delta;
+    node->weak_total += weak_delta;
+    struct bproc *owner = bproc_get(node->owner, node->domain, 0);
+    if (!owner || !owner->alive || owner->tgid == from->tgid) return;
+    if (prev_strong > 0 && node->strong_total <= 0)
+        bproc_queue_ptr_cookie(owner, BR_RELEASE, node->ptr, node->cookie);
+    if (prev_weak > 0 && node->weak_total <= 0)
+        bproc_queue_ptr_cookie(owner, BR_DECREFS, node->ptr, node->cookie);
+    binder_try_deliver(nfd, owner);
+}
+
+/* Process death (or binder fd close): nodes die, death recipients
+ * notified, in-flight senders get BR_DEAD_REPLY, ctx mgr released. */
+static void binder_proc_died(int nfd, pid_t tgid) {
+    for (int d = 0; d < 3; d++)
+        if (g_ctx_mgr[d] == tgid) {
+            fprintf(g_log, "  binder: context manager %d (domain %d) "
+                    "gone\n", tgid, d);
+            g_ctx_mgr[d] = 0;
+        }
+    for (struct bproc *p = g_bprocs; p; p = p->next) {
+        if (p->tgid != tgid || !p->alive) continue;
+        p->alive = 0;
+        fprintf(g_log, "  binder: proc %d domain %d died\n", tgid,
+                p->domain);
+        /* drop its waiters: their notify ids are invalid now */
+        struct bwaiter **wp = &g_bwaiters;
+        while (*wp) {
+            if ((*wp)->tgid == tgid && (*wp)->domain == p->domain) {
+                struct bwaiter *dead_w = *wp;
+                *wp = dead_w->next;
+                free(dead_w);
+            } else wp = &(*wp)->next;
+        }
+        /* queued incoming txns: sync senders get dead reply */
+        while (p->queue_head) {
+            struct btxn *txn = p->queue_head;
+            p->queue_head = txn->next;
+            btxn_free(txn);
+        }
+        p->queue_tail = NULL;
+    }
+    /* nodes owned by tgid die; notify death registrants */
+    for (struct bnode *node = g_bnodes; node; node = node->next) {
+        if (node->owner != tgid || !node->alive) continue;
+        node->alive = 0;
+        for (struct bproc *p = g_bprocs; p; p = p->next) {
+            if (!p->alive || p->domain != node->domain) continue;
+            for (struct bdeath *dr = p->deaths; dr; dr = dr->next) {
+                if (dr->node != node->id) continue;
+                unsigned char buf[12];
+                uint32_t br = BR_DEAD_BINDER;
+                memcpy(buf, &br, 4);
+                memcpy(buf + 4, &dr->cookie, 8);
+                bproc_queue_cmd(p, buf, sizeof(buf));
+                fprintf(g_log, "  binder: BR_DEAD_BINDER -> %d\n",
+                        p->tgid);
+                binder_try_deliver(nfd, p);
+            }
+        }
+    }
+    /* in-flight txns to tgid: sender gets BR_DEAD_REPLY */
+    struct btxn **pp = &g_inflight;
+    while (*pp) {
+        struct btxn *txn = *pp;
+        if (txn->to_tgid == tgid) {
+            *pp = txn->next;
+            struct bproc *from = bproc_get(txn->from_tgid, txn->domain, 0);
+            if (from && from->alive) {
+                /* deliver as a cmd; thread waiting for reply reads it.
+                 * If it is blocked in WRITE_READ, wake it. */
+                bproc_queue_simple(from, BR_DEAD_REPLY);
+                binder_try_deliver(nfd, from);
+            }
+            btxn_free(txn);
+        } else pp = &(*pp)->next;
+    }
+    /* services owned by dead nodes are dropped lazily on lookup */
+}
+
+/* Is this guest process gone (or zombie)? Supervisor only reaps its
+ * own descendants; a guest daemon reaped by its guest parent still
+ * has to trigger binder death notifications, so poll liveness. */
+static int binder_proc_gone(pid_t pid) {
+    char path[64], buf[512];
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return errno == ENOENT;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    char *rp = strrchr(buf, ')');
+    if (!rp || rp[1] != ' ') return 0;
+    return rp[2] == 'Z' || rp[2] == 'X';
+}
+static void binder_check_deaths(int nfd) {
+    for (struct bproc *p = g_bprocs; p; p = p->next) {
+        if (p->alive && binder_proc_gone(p->tgid))
+            binder_proc_died(nfd, p->tgid);
+    }
+}
+
+/* ioctl on a binder fd. May defer the notify (blocking read). */
+static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
+                                struct tracee *t, int domain) {
+    unsigned long cmd = req->data.args[1];
+    uint64_t arg = req->data.args[2];
+    struct bproc *p = bproc_get(t->tgid, domain, 1);
+    if (cmd == BINDER_VERSION) {
+        int32_t v = BINDER_PROTOCOL_VERSION;
+        if (arg && child_write(req->pid, arg, &v, 4) < 0)
+            respond(nfd, req, 0, -EFAULT, 0);
+        else
+            respond(nfd, req, 0, 0, 0);
+        return;
+    }
+    if (cmd == BINDER_SET_CONTEXT_MGR ||
+        cmd == BINDER_SET_CONTEXT_MGR_EXT) {
+        if (g_ctx_mgr[domain] && g_ctx_mgr[domain] != t->tgid) {
+            fprintf(g_log, "  binder: SET_CONTEXT_MGR domain %d by %d "
+                    "refused, held by %d\n", domain, t->tgid,
+                    g_ctx_mgr[domain]);
+            respond(nfd, req, 0, -EBUSY, 0);
+        } else {
+            g_ctx_mgr[domain] = t->tgid;
+            g_ctx_mgr_secctx[domain] = 0;
+            if (cmd == BINDER_SET_CONTEXT_MGR_EXT && arg) {
+                struct flat_binder_object o;
+                if (child_read(req->pid, arg, &o, sizeof(o)) ==
+                        (ssize_t)sizeof(o))
+                    g_ctx_mgr_secctx[domain] =
+                        !!(o.flags & FLAT_BINDER_FLAG_TXN_SECURITY_CTX);
+            }
+            fprintf(g_log, "  binder: %d is context manager domain %d\n",
+                    t->tgid, domain);
+            respond(nfd, req, 0, 0, 0);
+        }
+        return;
+    }
+    if (cmd == BINDER_SET_MAX_THREADS) {
+        size_t v = 0;
+        if (arg) child_read(req->pid, arg, &v, sizeof(v));
+        p->max_threads = (int)v;
+        fprintf(g_log, "  binder: pid %d max_threads=%d\n", t->tgid,
+                p->max_threads);
+        respond(nfd, req, 0, 0, 0);
+        return;
+    }
+    if (cmd == IOC(IOC_WRITE, 'b', 16, 4)) {
+        /* BINDER_ENABLE_ONEWAY_SPAM_DETECTION: accept, ignore */
+        respond(nfd, req, 0, 0, 0);
+        return;
+    }
+    if (cmd == BINDER_SET_IDLE_TIMEOUT ||
+        cmd == BINDER_SET_IDLE_PRIORITY || cmd == BINDER_THREAD_EXIT) {
+        if (cmd == BINDER_THREAD_EXIT) {
+            struct bthread *th = bthread_get(req->pid);
+            if (th->looper && p->looper_threads > 0) p->looper_threads--;
+            th->looper = 0;
+        }
+        respond(nfd, req, 0, 0, 0);
+        return;
+    }
+    if (cmd != BINDER_WRITE_READ) {
+        fprintf(g_log, "  binder: unknown ioctl %#lx -> -EINVAL\n", cmd);
+        respond(nfd, req, 0, -EINVAL, 0);
+        return;
+    }
+    struct binder_write_read wr;
+    if (child_read(req->pid, arg, &wr, sizeof(wr)) != (ssize_t)sizeof(wr)) {
+        respond(nfd, req, 0, -EFAULT, 0);
+        return;
+    }
+    if (wr.write_size < 0 || wr.write_size > 1024 * 1024 ||
+        wr.read_size < 0 || wr.read_size > 1024 * 1024) {
+        respond(nfd, req, 0, -EINVAL, 0);
+        return;
+    }
+    unsigned char *wbuf = malloc(wr.write_size ? wr.write_size : 1);
+    if (wr.write_size &&
+        child_read(req->pid, wr.write_buffer, wbuf, wr.write_size) < 0) {
+        free(wbuf);
+        respond(nfd, req, 0, -EFAULT, 0);
+        return;
+    }
+    unsigned char *rbuf = malloc(wr.read_size ? wr.read_size : 1);
+    size_t rused = 0;
+    size_t wpos = 0;
+    while (wpos + 4 <= (size_t)wr.write_size) {
+        uint32_t bc;
+        memcpy(&bc, wbuf + wpos, 4);
+        size_t adv = 0;
+        if (bc == BC_TRANSACTION || bc == BC_TRANSACTION_SG ||
+            bc == BC_REPLY || bc == BC_REPLY_SG) {
+            if (wpos + 4 + sizeof(struct binder_txn_data) >
+                (size_t)wr.write_size)
+                break;
+            struct binder_txn_data tr;
+            memcpy(&tr, wbuf + wpos + 4, sizeof(tr));
+            adv = 4 + sizeof(tr) +
+                  ((bc == BC_TRANSACTION_SG || bc == BC_REPLY_SG) ? 8 : 0);
+            if (bc == BC_TRANSACTION || bc == BC_TRANSACTION_SG)
+                rused += binder_route_txn(nfd, p, req->pid, &tr,
+                                          rbuf + rused,
+                                          wr.read_size - rused);
+            else
+                rused += binder_route_reply(nfd, p, req->pid, &tr,
+                                            rbuf + rused,
+                                            wr.read_size - rused);
+        } else if (bc == BC_FREE_BUFFER) {
+            uint64_t ptr;
+            memcpy(&ptr, wbuf + wpos + 4, 8);
+            barena_free(p, ptr);
+            adv = 12;
+        } else if (bc == BC_INCREFS || bc == BC_ACQUIRE ||
+                   bc == BC_RELEASE || bc == BC_DECREFS) {
+            uint32_t handle;
+            memcpy(&handle, wbuf + wpos + 4, 4);
+            binder_ref_change(nfd, p, handle,
+                              bc == BC_ACQUIRE ? 1 : bc == BC_RELEASE ? -1 : 0,
+                              bc == BC_INCREFS ? 1 : bc == BC_DECREFS ? -1 : 0);
+            adv = 8;
+        } else if (bc == BC_INCREFS_DONE || bc == BC_ACQUIRE_DONE) {
+            adv = 4 + sizeof(struct binder_ptr_cookie);
+        } else if (bc == BC_ATTEMPT_ACQUIRE) {
+            struct binder_pri_desc pd;
+            memcpy(&pd, wbuf + wpos + 4, sizeof(pd));
+            struct bhandle *h = bhandle_lookup(p, pd.desc);
+            struct bnode *node = h ? bnode_by_id(h->node) : NULL;
+            if (rused + 8 <= (size_t)wr.read_size) {
+                uint32_t br = BR_ACQUIRE_RESULT;
+                int32_t ok = node && node->alive ? 1 : 0;
+                memcpy(rbuf + rused, &br, 4);
+                memcpy(rbuf + rused + 4, &ok, 4);
+                rused += 8;
+            }
+            adv = 4 + sizeof(pd);
+        } else if (bc == BC_REGISTER_LOOPER || bc == BC_ENTER_LOOPER) {
+            struct bthread *th = bthread_get(req->pid);
+            if (!th->looper) {
+                th->looper = 1;
+                p->looper_threads++;
+            }
+            adv = 4;
+        } else if (bc == BC_EXIT_LOOPER) {
+            struct bthread *th = bthread_get(req->pid);
+            if (th->looper && p->looper_threads > 0) p->looper_threads--;
+            th->looper = 0;
+            adv = 4;
+        } else if (bc == BC_REQUEST_DEATH_NOTIFICATION ||
+                   bc == BC_CLEAR_DEATH_NOTIFICATION) {
+            struct binder_ptr_cookie pc;
+            memcpy(&pc, wbuf + wpos + 4, sizeof(pc));
+            struct bhandle *h = bhandle_lookup(p, (uint32_t)pc.ptr);
+            struct bnode *node = h ? bnode_by_id(h->node) : NULL;
+            if (bc == BC_REQUEST_DEATH_NOTIFICATION) {
+                if (node) {
+                    struct bdeath *dr = calloc(1, sizeof(*dr));
+                    dr->node = node->id;
+                    dr->cookie = pc.cookie;
+                    dr->next = p->deaths;
+                    p->deaths = dr;
+                    if (!node->alive) {
+                        unsigned char buf[12];
+                        uint32_t br = BR_DEAD_BINDER;
+                        memcpy(buf, &br, 4);
+                        memcpy(buf + 4, &pc.cookie, 8);
+                        bproc_queue_cmd(p, buf, sizeof(buf));
+                    }
+                }
+            } else {
+                struct bdeath **dp = &p->deaths;
+                while (*dp) {
+                    if ((*dp)->cookie == pc.cookie) {
+                        struct bdeath *dead_dr = *dp;
+                        *dp = dead_dr->next;
+                        free(dead_dr);
+                    } else dp = &(*dp)->next;
+                }
+                unsigned char buf[12];
+                uint32_t br = BR_CLEAR_DEATH_NOTIFICATION_DONE;
+                memcpy(buf, &br, 4);
+                memcpy(buf + 4, &pc.cookie, 8);
+                bproc_queue_cmd(p, buf, sizeof(buf));
+            }
+            adv = 4 + sizeof(pc);
+        } else if (bc == BC_DEAD_BINDER_DONE) {
+            adv = 12;
+        } else if (bc == BC_ACQUIRE_RESULT) {
+            adv = 8;
+        } else {
+            fprintf(g_log, "  binder: unknown BC %#x at %zu, stopping\n",
+                    bc, wpos);
+            break;
+        }
+        if (adv == 0 || wpos + adv > (size_t)wr.write_size) break;
+        wpos += adv;
+    }
+    free(wbuf);
+    wr.write_consumed = wpos;
+    /* pending cmds/txns for this process can ride this read */
+    if (rused == 0 && wr.read_size > 0) {
+        if (p->spawn_looper_pending && rused + 4 <= (size_t)wr.read_size) {
+            uint32_t br = BR_SPAWN_LOOPER;
+            memcpy(rbuf + rused, &br, 4);
+            rused += 4;
+            p->spawn_looper_pending = 0;
+        }
+        while (p->cmd_head && rused + p->cmd_head->len <= (size_t)wr.read_size) {
+            struct bcmd *c = p->cmd_head;
+            memcpy(rbuf + rused, c->buf, c->len);
+            rused += c->len;
+            p->cmd_head = c->next;
+            if (!p->cmd_head) p->cmd_tail = NULL;
+            free(c->buf);
+            free(c);
+        }
+        if (p->queue_head &&
+            (!p->queue_head->to_tid || p->queue_head->to_tid == (pid_t)req->pid)) {
+            /* build via a temporary waiter shim for fd installation */
+            struct bwaiter tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            tmp.req = *req;
+            tmp.tid = req->pid;
+            tmp.tgid = t->tgid;
+            tmp.domain = domain;
+            struct btxn *txn = p->queue_head;
+            size_t n = binder_build_txn_cmd(nfd, &tmp, p, txn,
+                                            rbuf + rused,
+                                            wr.read_size - rused);
+            if (n > 0) {
+                rused += n;
+                p->queue_head = txn->next;
+                if (!p->queue_head) p->queue_tail = NULL;
+                btxn_free(txn);
+            }
+        }
+    }
+    if (rused > 0 || wr.read_size == 0) {
+        wr.read_consumed = rused;
+        child_write(req->pid, arg, &wr, sizeof(wr));
+        if (rused)
+            child_write(req->pid, wr.read_buffer, rbuf, rused);
+        free(rbuf);
+        respond(nfd, req, 0, 0, 0);
+        return;
+    }
+    free(rbuf);
+    if (p->nonblock) {
+        wr.read_consumed = 0;
+        child_write(req->pid, arg, &wr, sizeof(wr));
+        respond(nfd, req, 0, -EAGAIN, 0);
+        return;
+    }
+    /* Block: defer this notification until work arrives. The guest
+     * thread stays suspended in its ioctl; the supervisor loop keeps
+     * serving everyone else. */
+    wr.read_consumed = 0;
+    child_write(req->pid, arg, &wr, sizeof(wr));
+    struct bwaiter *w = calloc(1, sizeof(*w));
+    w->req = *req;
+    w->tid = req->pid;
+    w->tgid = t->tgid;
+    w->domain = domain;
+    w->wr_addr = arg;
+    w->read_buf = wr.read_buffer;
+    w->read_size = wr.read_size;
+    w->next = g_bwaiters;
+    g_bwaiters = w;
+    fprintf(g_log, "  binder: tid %d blocked waiting (domain %d)\n",
+            req->pid, domain);
+}
+
+/* Open fake binder device: memfd sized for libbinder's mmap. */
+static int binder_open_fd(struct tracee *t, int domain, int flags) {
+    struct bproc *p = bproc_get(t->tgid, domain, 1);
+    p->alive = 1;
+    p->nonblock = !!(flags & O_NONBLOCK);
+    int fd = memfd_create("skernel-binder", MFD_CLOEXEC);
+    if (fd < 0) return -errno;
+    if (ftruncate(fd, 1024 * 1024) < 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+    fprintf(g_log, "  binder: open domain %d by %d\n", domain, t->tgid);
+    return fd;
 }
 
 static void handle_openat(int nfd, struct seccomp_notif *req,
@@ -1734,16 +3425,35 @@ static void handle_openat(int nfd, struct seccomp_notif *req,
         else addfd_respond(nfd, req, t, fd, flags, guest_abs);
         return;
     }
+    if (pc == PC_BINDER) {
+        int domain = binder_domain_of(guest_abs);
+        int fd = binder_open_fd(t, domain, flags);
+        fprintf(g_log, "  openat(%s) -> binder shim domain %d\n",
+                guest_abs, domain);
+        if (fd < 0) respond(nfd, req, 0, fd, 0);
+        else addfd_respond_kind(nfd, req, t, fd, flags, guest_abs,
+                                FDK_BINDER, domain);
+        return;
+    }
     if (pc == PC_FAKE_FILE) {
         char buf[512];
-        const char *content = fake_file_content(guest_abs, buf, sizeof(buf), t);
-        size_t len = strlen(content);
+        size_t len = 0;
+        const char *content = fake_file_content(guest_abs, buf, sizeof(buf),
+                                                t, &len);
+        if (!len) len = strlen(content);
         if (strstr(guest_abs, "cmdline") && strstr(guest_abs, "self"))
             len += 1; /* include NUL terminator */
+        int kind = FDK_NORMAL;
+        if (!strcmp(guest_abs, "/sys/fs/selinux/access"))
+            kind = FDK_SELINUX_ACCESS;
+        else if (!strncmp(guest_abs, "/sys/fs/selinux/", 16))
+            kind = FDK_SELINUX_CONTEXT;
         int fd = memfd_with_content("skernel-proc", content, len);
         fprintf(g_log, "  openat(%s) -> fake file\n", guest_abs);
         if (fd < 0) respond(nfd, req, 0, fd, 0);
-        else addfd_respond(nfd, req, t, fd, flags, NULL);
+        else addfd_respond_kind(nfd, req, t, fd, flags,
+                                kind == FDK_NORMAL ? NULL : guest_abs,
+                                kind, 0);
         return;
     }
     /* PC_ROOTFS. Strip O_PATH: ADDFD of an O_PATH fd fails EBADF
@@ -1798,9 +3508,10 @@ static void handle_path_op(int nfd, struct seccomp_notif *req,
             respond(nfd, req, n, 0, 0);
         return;
     }
-    if (pc == PC_PASSTHROUGH || pc == PC_PROPS || pc == PC_FAKE_FILE) {
+    if (pc == PC_PASSTHROUGH || pc == PC_PROPS || pc == PC_FAKE_FILE ||
+        pc == PC_BINDER) {
         if (pc == PC_PASSTHROUGH) { respond_continue(nfd, req); return; }
-        /* stat/access on fake/props: pretend a regular file */
+        /* stat/access on fake/props/binder */
         if (nr == __NR_faccessat || nr == __NR_faccessat2) {
             respond(nfd, req, 0, 0, 0);
             return;
@@ -1809,7 +3520,9 @@ static void handle_path_op(int nfd, struct seccomp_notif *req,
             /* stat our own /dev/null as template, adjust mode */
             struct stat st;
             stat("/dev/null", &st);
-            st.st_mode = S_IFREG | 0444;
+            st.st_mode = pc == PC_BINDER ? (S_IFCHR | 0666)
+                                         : (S_IFREG | 0444);
+            st.st_rdev = pc == PC_BINDER ? makedev(10, 235) : 0;
             st.st_uid = 0; st.st_gid = 0;
             st.st_size = pc == PC_PROPS ? (off_t)g_props_area_size : 0;
             if (nr == __NR_newfstatat) {
@@ -1820,7 +3533,10 @@ static void handle_path_op(int nfd, struct seccomp_notif *req,
                 struct statx stx;
                 memset(&stx, 0, sizeof(stx));
                 stx.stx_mask = STATX_BASIC_STATS;
-                stx.stx_mode = S_IFREG | 0444;
+                stx.stx_mode = pc == PC_BINDER ? (S_IFCHR | 0666)
+                                               : (S_IFREG | 0444);
+                stx.stx_rdev_major = pc == PC_BINDER ? 10 : 0;
+                stx.stx_rdev_minor = pc == PC_BINDER ? 235 : 0;
                 stx.stx_size = pc == PC_PROPS ? g_props_area_size : 0;
                 stx.stx_nlink = 1;
                 if (child_write(req->pid, req->data.args[4], &stx, sizeof(stx)) < 0)
@@ -2092,6 +3808,7 @@ static int supervise(int nfd, pid_t initial) {
             if (w <= 0) break;
             int rc = status_to_rc(status, w, w == initial);
             if (w == initial) initial_rc = rc;
+            binder_proc_died(nfd, w);
         }
         if (g_timeout_sec > 0) {
             struct timespec now;
@@ -2114,6 +3831,7 @@ static int supervise(int nfd, pid_t initial) {
                 return initial_rc >= 0 ? initial_rc : 124;
             }
         }
+        binder_check_deaths(nfd);
         struct pollfd pfd = { .fd = nfd, .events = POLLIN };
         int pr = poll(&pfd, 1, 200);
         if (pr < 0) {
@@ -2205,10 +3923,124 @@ static int supervise(int nfd, pid_t initial) {
                  nr == __NR_fchmodat2 || nr == __NR_fchownat ||
                  nr == __NR_utimensat)
             handle_path_op(nfd, &req, t);
+        else if (nr == __NR_ioctl) {
+            int domain = 0;
+            int kind = tracee_fd_kind(t, (int)req.data.args[0], &domain);
+            if (kind == FDK_BINDER)
+                handle_binder_ioctl(nfd, &req, t, domain);
+            else
+                respond_continue(nfd, &req);
+        }
+        else if (nr == __NR_close) {
+            int domain = 0;
+            int kind = tracee_fd_kind(t, (int)req.data.args[0], &domain);
+            if (kind == FDK_BINDER) {
+                fprintf(g_log, "  binder: close domain %d by %d\n",
+                        domain, t->tgid);
+                tracee_forget_fd(t, (int)req.data.args[0]);
+                binder_proc_died(nfd, t->tgid);
+            } else if (kind != FDK_NORMAL) {
+                tracee_forget_fd(t, (int)req.data.args[0]);
+            }
+            respond_continue(nfd, &req);
+        }
+        else if (nr == __NR_dup || nr == __NR_dup3 ||
+                 (nr == __NR_fcntl &&
+                  (req.data.args[1] == 0 /*F_DUPFD*/ ||
+                   req.data.args[1] == 1030 /*F_DUPFD_CLOEXEC*/))) {
+            int domain = 0;
+            int kind = tracee_fd_kind(t, (int)req.data.args[0], &domain);
+            if (kind == FDK_NORMAL) {
+                respond_continue(nfd, &req);
+            } else {
+                int sfd = pidfd_getfd_from(t->tgid, (int)req.data.args[0]);
+                if (sfd < 0) {
+                    respond(nfd, &req, 0, sfd, 0);
+                } else {
+                    int newfd = nr == __NR_dup3 ? (int)req.data.args[1] : 0;
+                    int cloexec = nr == __NR_dup3
+                        ? !!(req.data.args[2] & O_CLOEXEC)
+                        : req.data.args[1] == 1030;
+                    int gfd = install_fd_into(nfd, &req, sfd, newfd,
+                                              cloexec);
+                    close(sfd);
+                    if (gfd < 0) respond(nfd, &req, 0, gfd, 0);
+                    else {
+                        const char *fp = tracee_fd_path(
+                            t, (int)req.data.args[0]);
+                        tracee_record_fd_kind(t, gfd, fp ? fp : "",
+                                              kind, domain);
+                        respond(nfd, &req, gfd, 0, 0);
+                    }
+                }
+            }
+        }
+        else if (nr == __NR_read || nr == __NR_write) {
+            int domain = 0;
+            int kind = tracee_fd_kind(t, (int)req.data.args[0], &domain);
+            if (kind == FDK_BINDER) {
+                respond(nfd, &req, 0, -EINVAL, 0);
+            } else if (kind == FDK_SELINUX_ACCESS ||
+                       kind == FDK_SELINUX_CONTEXT) {
+                /* find fd record (siblings share fd table) */
+                char *resp = NULL;
+                for (struct tracee *s = g_tracees; s && !resp; s = s->next) {
+                    if (s->tgid != t->tgid) continue;
+                    for (int i = 0; i < s->nfds; i++)
+                        if (s->fds[i].fd == (int)req.data.args[0])
+                            resp = s->fds[i].selinux_resp;
+                }
+                if (!resp) {
+                    respond_continue(nfd, &req);
+                } else if (nr == __NR_write) {
+                    char q[256] = "";
+                    size_t qn = req.data.args[2] < sizeof(q) - 1
+                                    ? req.data.args[2] : sizeof(q) - 1;
+                    child_read(req.pid, req.data.args[1], q, qn);
+                    if (kind == FDK_SELINUX_ACCESS)
+                        snprintf(resp, 256,
+                                 "ffffffff ffffffff 0 0 1 0\n");
+                    else
+                        snprintf(resp, 256, "%s", q);
+                    fprintf(g_log, "  selinux %s write: %s -> %s",
+                            kind == FDK_SELINUX_ACCESS ? "access"
+                                                       : "context",
+                            q, resp);
+                    respond(nfd, &req, req.data.args[2], 0, 0);
+                } else {
+                    size_t n = strlen(resp);
+                    if (n > req.data.args[2]) n = req.data.args[2];
+                    if (n && child_write(req.pid, req.data.args[1], resp,
+                                         n) < 0)
+                        respond(nfd, &req, 0, -EFAULT, 0);
+                    else {
+                        resp[0] = 0; /* one-shot, then EOF */
+                        respond(nfd, &req, n, 0, 0);
+                    }
+                }
+            } else {
+                respond_continue(nfd, &req);
+            }
+        }
         else if (nr == __NR_fstat) {
             /* Bionic checks uid/gid/mode on the prop-area fd itself */
             const char *fp = tracee_fd_path(t, (int)req.data.args[0]);
-            if (fp && !strcmp(fp, "/dev/__properties__")) {
+            int domain = 0;
+            int kind = tracee_fd_kind(t, (int)req.data.args[0], &domain);
+            if (kind == FDK_BINDER) {
+                struct stat st;
+                stat("/dev/null", &st);
+                st.st_mode = S_IFCHR | 0666;
+                st.st_rdev = makedev(10, 235);
+                st.st_uid = 0; st.st_gid = 0;
+                st.st_size = 0;
+                st.st_nlink = 1;
+                if (child_write(req.pid, req.data.args[1], &st,
+                                sizeof(st)) < 0)
+                    respond(nfd, &req, 0, -EFAULT, 0);
+                else
+                    respond(nfd, &req, 0, 0, 0);
+            } else if (fp && !strcmp(fp, "/dev/__properties__")) {
                 struct stat st;
                 stat("/dev/null", &st);
                 st.st_mode = S_IFREG | 0444;
@@ -2256,9 +4088,10 @@ static int supervise(int nfd, pid_t initial) {
             /* handled */
         } else {
             /* Includes wait4, kill, getpid/getppid (real pids:
-             * wait/kill semantics need them), mmap/mprotect, futex,
-             * sockets, binder ioctls would land here if a binder fd
-             * existed -- it cannot, /dev/binder is blocked. */
+             * wait/kill semantics need them), mmap/mprotect (binder
+             * fd is a memfd, so libbinder's mmap works), futex,
+             * sockets, poll/epoll (binder memfd always reads ready;
+             * the following WRITE_READ blocks in the shim). */
             respond_continue(nfd, &req);
         }
         fflush(g_log);
@@ -2678,6 +4511,28 @@ int main(int argc, char **argv) {
     char **guest_argv = &argv[i + 1];
     int guest_argc = argc - (i + 1);
     normalize_guest("/", guest_prog, g_initial_exe, sizeof(g_initial_exe));
+
+    /* binder arena: pre-mapped at a fixed VA before fork so every
+     * guest process has it at the same address (COW); supervisor
+     * writes delivered parcels there via process_vm_writev. */
+    {
+        static const uintptr_t bases[] = {
+            BINDER_ARENA_BASE, 0x5000000000ULL, 0x4000000000ULL,
+            0x3000000000ULL,
+        };
+        for (size_t i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+            void *m = mmap((void *)bases[i], BINDER_ARENA_SIZE,
+                           PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS |
+                               MAP_FIXED_NOREPLACE,
+                           -1, 0);
+            if (m != MAP_FAILED) {
+                g_binder_arena = (uintptr_t)m;
+                break;
+            }
+        }
+        if (!g_binder_arena) die("mmap binder arena");
+    }
 
     /* shared page: mapped before fork; each guest process has its
      * own COW copy at the same VA, supervisor reads/writes it via

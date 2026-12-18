@@ -1,0 +1,574 @@
+/* binder_test: original raw-protocol test for the skernel binder
+ * shim. One binary, forks a server child; parent acts as client.
+ * Exercises: supervisor IServiceManager registry (add/get/check/list),
+ * sync transaction echo with fd passing both ways, oneway, death
+ * notification, ping/interface transactions, SELinux context lie.
+ * Runs as a guest program under skernel (x86_64 VM or aarch64
+ * device); static, no libc binder library involved. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define IOC(dir, type, nr, size) \
+    (((unsigned)(dir) << 30) | ((unsigned)(size) << 16) | \
+     ((unsigned)(type) << 8) | (unsigned)(nr))
+struct binder_write_read {
+    int64_t write_size, write_consumed;
+    uint64_t write_buffer;
+    int64_t read_size, read_consumed;
+    uint64_t read_buffer;
+};
+struct binder_txn_data {
+    union { uint32_t handle; uint64_t ptr; } target;
+    uint64_t cookie;
+    uint32_t code, flags;
+    int32_t sender_pid;
+    uint32_t sender_euid;
+    uint64_t data_size, offsets_size;
+    union { struct { uint64_t buffer, offsets; } ptr; uint8_t buf[16]; } data;
+};
+struct flat_binder_object {
+    uint32_t type, flags;
+    union { uint64_t binder; uint32_t handle; } u;
+    uint64_t cookie;
+};
+struct binder_fd_object {
+    uint32_t type, pad_flags, fd, pad;
+    uint64_t cookie;
+};
+struct binder_ptr_cookie { uint64_t ptr, cookie; };
+
+#define BINDER_WRITE_READ IOC(3, 'b', 1, sizeof(struct binder_write_read))
+#define BINDER_SET_MAX_THREADS IOC(1, 'b', 5, 8)
+#define BINDER_VERSION IOC(3, 'b', 9, 4)
+#define BC_TRANSACTION IOC(1, 'c', 0, sizeof(struct binder_txn_data))
+#define BC_REPLY IOC(1, 'c', 1, sizeof(struct binder_txn_data))
+#define BC_FREE_BUFFER IOC(1, 'c', 3, 8)
+#define BC_ACQUIRE IOC(1, 'c', 5, 4)
+#define BC_INCREFS_DONE IOC(1, 'c', 8, sizeof(struct binder_ptr_cookie))
+#define BC_ACQUIRE_DONE IOC(1, 'c', 9, sizeof(struct binder_ptr_cookie))
+#define BC_ENTER_LOOPER IOC(1, 'c', 12, 0)
+#define BC_REQUEST_DEATH_NOTIFICATION \
+    IOC(1, 'c', 14, sizeof(struct binder_ptr_cookie))
+#define BC_DEAD_BINDER_DONE IOC(1, 'c', 16, 8)
+#define BR_TRANSACTION IOC(2, 'r', 2, sizeof(struct binder_txn_data))
+#define BR_REPLY IOC(2, 'r', 3, sizeof(struct binder_txn_data))
+#define BR_DEAD_REPLY IOC(2, 'r', 5, 0)
+#define BR_TRANSACTION_COMPLETE IOC(2, 'r', 6, 0)
+#define BR_INCREFS IOC(2, 'r', 7, sizeof(struct binder_ptr_cookie))
+#define BR_ACQUIRE IOC(2, 'r', 8, sizeof(struct binder_ptr_cookie))
+#define BR_RELEASE IOC(2, 'r', 9, sizeof(struct binder_ptr_cookie))
+#define BR_DECREFS IOC(2, 'r', 10, sizeof(struct binder_ptr_cookie))
+#define BR_NOOP IOC(2, 'r', 12, 0)
+#define BR_SPAWN_LOOPER IOC(2, 'r', 13, 0)
+#define BR_DEAD_BINDER IOC(2, 'r', 15, 8)
+#define BR_FAILED_REPLY IOC(2, 'r', 17, 0)
+#define BINDER_TYPE_BINDER 0x73622a85U
+#define BINDER_TYPE_HANDLE 0x73682a85U
+#define BINDER_TYPE_FD 0x66642a85U
+#define TF_ONE_WAY 1
+#define PING_TRANSACTION 0x5f504e47U
+#define INTERFACE_TRANSACTION 0x5f4e5446U
+
+static int g_fd;
+static int g_failures;
+#define CHECK(cond, ...) do { \
+    if (!(cond)) { printf("FAIL: "); printf(__VA_ARGS__); \
+                   printf(" (errno=%s)\n", strerror(errno)); \
+                   g_failures++; } \
+    else { printf("ok: "); printf(__VA_ARGS__); printf("\n"); } \
+    fflush(stdout); \
+} while (0)
+
+/* --- parcel helpers --- */
+struct parcel {
+    unsigned char data[4096];
+    size_t size;
+    uint64_t offsets[8];
+    size_t noffsets;
+};
+static void p_i32(struct parcel *p, int32_t v) {
+    memcpy(p->data + p->size, &v, 4);
+    p->size += 4;
+}
+static void p_string16(struct parcel *p, const char *s) {
+    size_t len = strlen(s);
+    p_i32(p, (int32_t)len);
+    size_t bytes = ((len + 1) * 2 + 3) & ~(size_t)3;
+    memset(p->data + p->size, 0, bytes);
+    for (size_t i = 0; i < len; i++) p->data[p->size + i * 2] = s[i];
+    p->size += bytes;
+}
+static void p_token(struct parcel *p, const char *iface) {
+    p_i32(p, (int32_t)0x80000000);
+    p_i32(p, -1);
+    p_i32(p, 0x53595354);
+    p_string16(p, iface);
+}
+static void p_binder_obj(struct parcel *p, uint64_t ptr, uint64_t cookie) {
+    struct flat_binder_object o = { 0 };
+    o.type = BINDER_TYPE_BINDER;
+    o.flags = 0x100;
+    o.u.binder = ptr;
+    o.cookie = cookie;
+    p->offsets[p->noffsets++] = p->size;
+    memcpy(p->data + p->size, &o, sizeof(o));
+    p->size += sizeof(o);
+    p_i32(p, 12); /* stability SYSTEM */
+}
+static void p_fd_obj(struct parcel *p, int fd) {
+    struct binder_fd_object o = { 0 };
+    o.type = BINDER_TYPE_FD;
+    o.fd = fd;
+    p->offsets[p->noffsets++] = p->size;
+    memcpy(p->data + p->size, &o, sizeof(o));
+    p->size += sizeof(o);
+}
+struct reader { const unsigned char *data; size_t size, pos; };
+static int32_t r_i32(struct reader *r) {
+    int32_t v = 0;
+    if (r->pos + 4 <= r->size) memcpy(&v, r->data + r->pos, 4);
+    r->pos += 4;
+    return v;
+}
+static int r_string16(struct reader *r, char *out, size_t cap) {
+    int32_t len = r_i32(r);
+    if (len < 0) { out[0] = 0; return -1; }
+    size_t n = 0;
+    for (int32_t i = 0; i < len && n + 1 < cap; i++)
+        out[n++] = r->data[r->pos + i * 2];
+    out[n] = 0;
+    r->pos += ((size_t)(len + 1) * 2 + 3) & ~(size_t)3;
+    return 0;
+}
+
+/* --- driver helpers --- */
+static unsigned char g_rbuf[8192];
+static int write_read(const unsigned char *w, size_t wsize,
+                      unsigned char *r, size_t rsize, size_t *rused) {
+    struct binder_write_read wr = { 0 };
+    wr.write_size = wsize;
+    wr.write_buffer = (uint64_t)w;
+    wr.read_size = rsize;
+    wr.read_buffer = (uint64_t)r;
+    int rc = ioctl(g_fd, BINDER_WRITE_READ, &wr);
+    if (rc < 0) return -1;
+    *rused = wr.read_consumed;
+    return 0;
+}
+
+/* Pending BC commands queued by BR handling (ref dones etc). */
+static unsigned char g_pending[4096];
+static size_t g_pending_len;
+static void queue_cmd(uint32_t bc, const void *arg, size_t arglen) {
+    memcpy(g_pending + g_pending_len, &bc, 4);
+    g_pending_len += 4;
+    if (arglen) {
+        memcpy(g_pending + g_pending_len, arg, arglen);
+        g_pending_len += arglen;
+    }
+}
+static uint64_t g_dead_cookie_seen;
+
+/* Handle non-transaction BRs; returns bytes consumed, sets *done
+ * when a BR_REPLY/DEAD/FAILED was copied to reply parcel. */
+static size_t handle_br(const unsigned char *r, size_t len,
+                        struct parcel *reply, int *done) {
+    uint32_t br;
+    memcpy(&br, r, 4);
+    if (br == BR_TRANSACTION_COMPLETE || br == BR_NOOP ||
+        br == BR_SPAWN_LOOPER)
+        return 4;
+    if (br == BR_INCREFS || br == BR_ACQUIRE || br == BR_RELEASE ||
+        br == BR_DECREFS) {
+        struct binder_ptr_cookie pc;
+        memcpy(&pc, r + 4, sizeof(pc));
+        if (br == BR_INCREFS) queue_cmd(BC_INCREFS_DONE, &pc, sizeof(pc));
+        if (br == BR_ACQUIRE) queue_cmd(BC_ACQUIRE_DONE, &pc, sizeof(pc));
+        return 4 + sizeof(pc);
+    }
+    if (br == BR_DEAD_BINDER) {
+        uint64_t cookie;
+        memcpy(&cookie, r + 4, 8);
+        g_dead_cookie_seen = cookie;
+        queue_cmd(BC_DEAD_BINDER_DONE, &cookie, 8);
+        return 12;
+    }
+    if (br == BR_REPLY) {
+        struct binder_txn_data tr;
+        memcpy(&tr, r + 4, sizeof(tr));
+        reply->size = tr.data_size < sizeof(reply->data)
+                          ? tr.data_size : sizeof(reply->data);
+        memcpy(reply->data, (void *)tr.data.ptr.buffer, reply->size);
+        reply->noffsets = tr.offsets_size / 8;
+        if (reply->noffsets > 8) reply->noffsets = 8;
+        memcpy(reply->offsets, (void *)tr.data.ptr.offsets,
+               reply->noffsets * 8);
+        uint64_t buf = tr.data.ptr.buffer;
+        queue_cmd(BC_FREE_BUFFER, &buf, 8);
+        *done = 1;
+        return 4 + sizeof(tr);
+    }
+    if (br == BR_DEAD_REPLY || br == BR_FAILED_REPLY) {
+        *done = br == BR_DEAD_REPLY ? 2 : 3;
+        return 4;
+    }
+    printf("binder_test: unknown BR %#x len %zu\n", br, len);
+    return len;
+}
+
+/* Synchronous transact; returns 0 ok, 2 dead, 3 failed, -1 error. */
+static int transact(uint32_t handle, uint32_t code, struct parcel *in,
+                    struct parcel *reply, int oneway) {
+    unsigned char w[8192];
+    size_t wlen = 0;
+    memcpy(w, g_pending, g_pending_len);
+    wlen += g_pending_len;
+    g_pending_len = 0;
+    uint32_t bc = BC_TRANSACTION;
+    struct binder_txn_data tr = { 0 };
+    tr.target.handle = handle;
+    tr.code = code;
+    tr.flags = oneway ? TF_ONE_WAY : 0;
+    tr.data_size = in->size;
+    tr.offsets_size = in->noffsets * 8;
+    tr.data.ptr.buffer = (uint64_t)in->data;
+    tr.data.ptr.offsets = (uint64_t)in->offsets;
+    memcpy(w + wlen, &bc, 4);
+    wlen += 4;
+    memcpy(w + wlen, &tr, sizeof(tr));
+    wlen += sizeof(tr);
+    int done = 0;
+    reply->size = 0;
+    reply->noffsets = 0;
+    for (int iter = 0; iter < 100 && !done; iter++) {
+        size_t rused = 0;
+        if (write_read(w, wlen, g_rbuf, sizeof(g_rbuf), &rused) < 0)
+            return -1;
+        wlen = 0;
+        size_t pos = 0;
+        int saw_complete = 0;
+        while (pos + 4 <= rused) {
+            uint32_t br;
+            memcpy(&br, g_rbuf + pos, 4);
+            if (br == BR_TRANSACTION_COMPLETE) saw_complete = 1;
+            pos += handle_br(g_rbuf + pos, rused - pos, reply, &done);
+            if (done) break;
+        }
+        if (oneway && saw_complete) return 0;
+        /* flush queued dones on next round */
+        memcpy(w, g_pending, g_pending_len);
+        wlen = g_pending_len;
+        g_pending_len = 0;
+    }
+    return done == 1 ? 0 : done;
+}
+
+static int open_binder(void) {
+    g_fd = open("/dev/binder", O_RDWR | O_CLOEXEC);
+    if (g_fd < 0) return -1;
+    int32_t version = 0;
+    if (ioctl(g_fd, BINDER_VERSION, &version) < 0 || version != 8) {
+        printf("binder_test: version ioctl -> %d errno=%s\n", version,
+               strerror(errno));
+        return -1;
+    }
+    size_t max_threads = 15;
+    ioctl(g_fd, BINDER_SET_MAX_THREADS, &max_threads);
+    void *map = mmap(NULL, 128 * 1024, PROT_READ,
+                     MAP_PRIVATE | MAP_NORESERVE, g_fd, 0);
+    if (map == MAP_FAILED) {
+        printf("binder_test: mmap binder fd: %s\n", strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static char g_server_obj;
+#define SERVER_PTR ((uint64_t)&g_server_obj)
+
+static void server_main(int ready_pipe) {
+    if (open_binder() < 0) _exit(2);
+    /* addService("test.echo", this) via supervisor registry */
+    struct parcel in = { 0 }, reply = { 0 };
+    p_token(&in, "android.os.IServiceManager");
+    p_string16(&in, "test.echo");
+    p_binder_obj(&in, SERVER_PTR, SERVER_PTR);
+    p_i32(&in, 0); /* allowIsolated */
+    p_i32(&in, 8); /* dumpPriority DEFAULT */
+    int rc = transact(0, 3, &in, &reply, 0);
+    if (rc != 0) {
+        printf("server: addService rc=%d\n", rc);
+        _exit(3);
+    }
+    printf("server: registered test.echo\n");
+    fflush(stdout);
+    if (write(ready_pipe, "R", 1) != 1) _exit(4);
+    /* looper */
+    unsigned char w[4096];
+    size_t wlen = 0;
+    uint32_t bc = BC_ENTER_LOOPER;
+    memcpy(w, &bc, 4);
+    wlen = 4;
+    for (;;) {
+        memcpy(w + wlen, g_pending, g_pending_len);
+        wlen += g_pending_len;
+        g_pending_len = 0;
+        size_t rused = 0;
+        if (write_read(w, wlen, g_rbuf, sizeof(g_rbuf), &rused) < 0) {
+            printf("server: write_read: %s\n", strerror(errno));
+            _exit(5);
+        }
+        wlen = 0;
+        size_t pos = 0;
+        while (pos + 4 <= rused) {
+            uint32_t br;
+            memcpy(&br, g_rbuf + pos, 4);
+            if (br == BR_TRANSACTION) {
+                struct binder_txn_data tr;
+                memcpy(&tr, g_rbuf + pos + 4, sizeof(tr));
+                printf("server: txn code=%u from pid=%d uid=%u\n",
+                       tr.code, tr.sender_pid, tr.sender_euid);
+                fflush(stdout);
+                if (tr.code == 99) _exit(0); /* die on request */
+                struct parcel rin = { 0 };
+                rin.size = tr.data_size;
+                memcpy(rin.data, (void *)tr.data.ptr.buffer, rin.size);
+                rin.noffsets = tr.offsets_size / 8;
+                memcpy(rin.offsets, (void *)tr.data.ptr.offsets,
+                       rin.noffsets * 8);
+                struct reader rd = { rin.data, rin.size, 0 };
+                char iface[128], msg[128];
+                r_i32(&rd); r_i32(&rd); r_i32(&rd);
+                r_string16(&rd, iface, sizeof(iface));
+                r_string16(&rd, msg, sizeof(msg));
+                /* fd object: read "ping" from it */
+                char fdbuf[64] = "";
+                if (rin.noffsets >= 1) {
+                    struct binder_fd_object fo;
+                    memcpy(&fo, rin.data + rin.offsets[0], sizeof(fo));
+                    ssize_t n = read(fo.fd, fdbuf, sizeof(fdbuf) - 1);
+                    if (n > 0) fdbuf[n] = 0;
+                    close(fo.fd);
+                }
+                uint64_t buf = tr.data.ptr.buffer;
+                queue_cmd(BC_FREE_BUFFER, &buf, 8);
+                if (!(tr.flags & TF_ONE_WAY)) {
+                    struct parcel out = { 0 };
+                    p_i32(&out, 0); /* no exception */
+                    char combined[256];
+                    snprintf(combined, sizeof(combined), "echo:%s:%s",
+                             msg, fdbuf);
+                    p_string16(&out, combined);
+                    int pipefd[2];
+                    if (pipe(pipefd) == 0) {
+                        if (write(pipefd[1], "pong", 4) < 0) {}
+                        close(pipefd[1]);
+                        p_fd_obj(&out, pipefd[0]);
+                    }
+                    unsigned char rw[8192];
+                    size_t rwlen = 0;
+                    memcpy(rw, g_pending, g_pending_len);
+                    rwlen += g_pending_len;
+                    g_pending_len = 0;
+                    uint32_t rbc = BC_REPLY;
+                    struct binder_txn_data rtr = { 0 };
+                    rtr.data_size = out.size;
+                    rtr.offsets_size = out.noffsets * 8;
+                    rtr.data.ptr.buffer = (uint64_t)out.data;
+                    rtr.data.ptr.offsets = (uint64_t)out.offsets;
+                    memcpy(rw + rwlen, &rbc, 4);
+                    rwlen += 4;
+                    memcpy(rw + rwlen, &rtr, sizeof(rtr));
+                    rwlen += sizeof(rtr);
+                    size_t rused2 = 0;
+                    write_read(rw, rwlen, g_rbuf, sizeof(g_rbuf), &rused2);
+                    /* rused2 commands handled next loop iteration by
+                     * reprocessing: simplify, expect TRANSACTION_COMPLETE */
+                    if (pipefd[0] >= 0) close(pipefd[0]);
+                }
+                pos += 4 + sizeof(tr);
+            } else {
+                int done = 0;
+                struct parcel dummy = { 0 };
+                pos += handle_br(g_rbuf + pos, rused - pos, &dummy, &done);
+            }
+        }
+    }
+}
+
+int main(void) {
+    /* SELinux context lie */
+    char ctx[128] = "";
+    int cfd = open("/proc/self/attr/current", O_RDONLY);
+    if (cfd >= 0) {
+        ssize_t n = read(cfd, ctx, sizeof(ctx) - 1);
+        if (n > 0) ctx[n] = 0;
+        close(cfd);
+    }
+    CHECK(strcmp(ctx, "u:r:su:s0") == 0,
+          "selinux context lie: %s", ctx);
+
+    int ready[2];
+    if (pipe(ready) < 0) return 1;
+    pid_t server = fork();
+    if (server == 0) {
+        close(ready[0]);
+        server_main(ready[1]);
+        _exit(0);
+    }
+    close(ready[1]);
+    char ch;
+    if (read(ready[0], &ch, 1) != 1) {
+        printf("FAIL: server did not register\n");
+        return 1;
+    }
+    if (open_binder() < 0) {
+        printf("FAIL: open_binder client\n");
+        return 1;
+    }
+    printf("ok: client binder open+version+mmap\n");
+
+    /* ping + interface on handle 0 */
+    struct parcel in = { 0 }, reply = { 0 };
+    int rc = transact(0, PING_TRANSACTION, &in, &reply, 0);
+    CHECK(rc == 0, "ping servicemanager rc=%d", rc);
+    memset(&in, 0, sizeof(in));
+    rc = transact(0, INTERFACE_TRANSACTION, &in, &reply, 0);
+    char desc[128] = "";
+    if (rc == 0) {
+        struct reader rd = { reply.data, reply.size, 0 };
+        r_string16(&rd, desc, sizeof(desc));
+    }
+    CHECK(rc == 0 && strcmp(desc, "android.os.IServiceManager") == 0,
+          "interface descriptor: %s", desc);
+
+    /* listServices contains test.echo */
+    memset(&in, 0, sizeof(in));
+    p_token(&in, "android.os.IServiceManager");
+    p_i32(&in, 15);
+    rc = transact(0, 4, &in, &reply, 0);
+    int found = 0, count = -1;
+    if (rc == 0) {
+        struct reader rd = { reply.data, reply.size, 0 };
+        r_i32(&rd); /* exception */
+        count = r_i32(&rd);
+        for (int i = 0; i < count; i++) {
+            char name[160];
+            r_string16(&rd, name, sizeof(name));
+            printf("  service: %s\n", name);
+            if (strcmp(name, "test.echo") == 0) found = 1;
+        }
+    }
+    CHECK(rc == 0 && found, "listServices count=%d contains test.echo",
+          count);
+
+    /* checkService missing -> null */
+    memset(&in, 0, sizeof(in));
+    p_token(&in, "android.os.IServiceManager");
+    p_string16(&in, "test.missing");
+    rc = transact(0, 2, &in, &reply, 0);
+    uint64_t nullbinder = 1;
+    if (rc == 0 && reply.noffsets >= 1) {
+        struct flat_binder_object o;
+        memcpy(&o, reply.data + reply.offsets[0], sizeof(o));
+        nullbinder = o.u.binder;
+    }
+    CHECK(rc == 0 && nullbinder == 0, "checkService missing -> null");
+
+    /* getService test.echo -> handle */
+    memset(&in, 0, sizeof(in));
+    p_token(&in, "android.os.IServiceManager");
+    p_string16(&in, "test.echo");
+    rc = transact(0, 1, &in, &reply, 0);
+    uint32_t handle = 0;
+    if (rc == 0 && reply.noffsets >= 1) {
+        struct flat_binder_object o;
+        memcpy(&o, reply.data + reply.offsets[0], sizeof(o));
+        if (o.type == BINDER_TYPE_HANDLE) handle = o.u.handle;
+    }
+    CHECK(rc == 0 && handle != 0, "getService test.echo handle=%u",
+          handle);
+    if (!handle) return 1;
+    /* acquire strong ref like BpBinder */
+    queue_cmd(BC_ACQUIRE, &handle, 4);
+
+    /* echo transaction with fd passing */
+    int pipefd[2];
+    if (pipe(pipefd) < 0) return 1;
+    if (write(pipefd[1], "ping", 4) < 0) return 1;
+    close(pipefd[1]);
+    memset(&in, 0, sizeof(in));
+    p_token(&in, "test.IEcho");
+    p_string16(&in, "hello");
+    p_fd_obj(&in, pipefd[0]);
+    rc = transact(handle, 1, &in, &reply, 0);
+    char msg[256] = "", fdbuf[64] = "";
+    if (rc == 0) {
+        struct reader rd = { reply.data, reply.size, 0 };
+        r_i32(&rd);
+        r_string16(&rd, msg, sizeof(msg));
+        if (reply.noffsets >= 1) {
+            struct binder_fd_object fo;
+            memcpy(&fo, reply.data + reply.offsets[0], sizeof(fo));
+            ssize_t n = read(fo.fd, fdbuf, sizeof(fdbuf) - 1);
+            if (n > 0) fdbuf[n] = 0;
+            close(fo.fd);
+        }
+    }
+    CHECK(rc == 0 && strcmp(msg, "echo:hello:ping") == 0,
+          "echo txn reply: %s", msg);
+    CHECK(strcmp(fdbuf, "pong") == 0, "fd passed back content: %s",
+          fdbuf);
+    close(pipefd[0]);
+
+    /* death notification */
+    struct binder_ptr_cookie pc = { handle, 0xdeadbeef };
+    queue_cmd(BC_REQUEST_DEATH_NOTIFICATION, &pc, sizeof(pc));
+    memset(&in, 0, sizeof(in));
+    p_token(&in, "test.IEcho");
+    rc = transact(handle, 99, &in, &reply, 1); /* oneway: server exits */
+    CHECK(rc == 0, "oneway die txn rc=%d", rc);
+    int status;
+    waitpid(server, &status, 0);
+    printf("ok: server exited status=%d\n", WEXITSTATUS(status));
+    /* read until BR_DEAD_BINDER (may already be queued) */
+    for (int iter = 0; iter < 50 && !g_dead_cookie_seen; iter++) {
+        unsigned char w[4096];
+        memcpy(w, g_pending, g_pending_len);
+        size_t wlen = g_pending_len;
+        g_pending_len = 0;
+        size_t rused = 0;
+        if (write_read(w, wlen, g_rbuf, sizeof(g_rbuf), &rused) < 0)
+            break;
+        size_t pos = 0;
+        while (pos + 4 <= rused) {
+            int done = 0;
+            struct parcel dummy = { 0 };
+            pos += handle_br(g_rbuf + pos, rused - pos, &dummy, &done);
+        }
+    }
+    CHECK(g_dead_cookie_seen == 0xdeadbeef,
+          "death notification cookie=%#lx",
+          (unsigned long)g_dead_cookie_seen);
+
+    /* transact to dead handle -> BR_DEAD_REPLY */
+    memset(&in, 0, sizeof(in));
+    p_token(&in, "test.IEcho");
+    p_string16(&in, "again");
+    rc = transact(handle, 1, &in, &reply, 0);
+    CHECK(rc == 2, "txn to dead service rc=%d (want dead reply)", rc);
+
+    printf(g_failures ? "BINDER_TEST FAILED (%d)\n"
+                      : "BINDER_TEST PASSED\n", g_failures);
+    return g_failures ? 1 : 0;
+}

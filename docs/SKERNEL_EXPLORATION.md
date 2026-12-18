@@ -36,6 +36,20 @@ firmware is distributed with any of this.
   PROT_EXEC from the shell domain worked. Design in
   `docs/P1_DESIGN.md` (including the v1 jump-to-address-0 bug found
   by the first on-device run and fixed in v2).
+- **P2 done on device** (2026-12-18, stock Edge 70): guest sh spawns
+  children, identity lies, fake Samsung prop_area (693 props,
+  `getprop` SM-S911B + fingerprint on device), ~5,200 trapped
+  syscalls, exit 0. Design in `docs/P2_DESIGN.md`.
+- **P3 prototype built** (design in `docs/P3_DESIGN.md`): userspace
+  binder shim in the supervisor — fake /dev/binder|hwbinder|vndbinder
+  (memfd), deferred seccomp notifications as blocking WRITE_READ,
+  transaction routing with parcel object translation and fd passing
+  (pidfd_getfd + ADDFD), death notifications, supervisor
+  IServiceManager registry with real guest servicemanager able to
+  claim handle 0, SELinux context/access lies closing the P2
+  u:r:shell:s0 leak. Raw-protocol binder_test passes in the VM
+  (register/echo/fd/death); on-device gate is `p3-test` in the
+  p3-adb bundle (binder_test + guest service/servicemanager).
 - **P2 prototype built** (design in `docs/P2_DESIGN.md`): execve
   re-entry via SIGSYS handler in the guest process (same PID, real
   wait4 semantics), multi-tracee supervisor with per-process guest
