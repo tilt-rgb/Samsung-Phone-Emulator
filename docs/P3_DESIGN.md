@@ -10,6 +10,31 @@ and implements the binder kernel interface in the supervisor.
 Goal remains One UI Home on screen (P5), no root. Guest: SM-S911B
 (dm1q) Android 14 / One UI 6.1.1 userspace. Host: Edge 70 stock.
 
+On-device P3 test (2026-12-18) found two bugs, both fixed:
+1. `binder_test: File exists`, exit 126. binder_test is a static
+   ET_EXEC at 0x400000 -- and so was skernel itself (aarch64 build
+   was plain `-static`), inherited by every guest process via fork.
+   `MAP_FIXED_NOREPLACE` at 0x400000 collided with skernel's own
+   image. Fix: skernel aarch64 builds `-static-pie` (randomized high
+   VA, 0x400000 free), and the loader now tracks the previous guest
+   prog/interp VA ranges and unmaps them on ET_EXEC collision
+   (execve replaces the address space; argv/envp are copied out of
+   the old image first). Static->static exec validated in VM.
+2. `service list` hung in a futex/getuid/writev loop.
+   libbinder's defaultServiceManager() blocks in
+   WaitForProperty("servicemanager.ready","true") logging "Waited
+   for servicemanager.ready for a second..." via liblog -- and
+   connect("/dev/socket/logdw") was reaching the HOST logd, since
+   unix socket paths were not translated. Fix: supervisor
+   synthesizes servicemanager.ready/hwservicemanager.ready=true
+   (its registry answers from the start), connect/bind of absolute
+   unix paths are performed by the supervisor on a pidfd_getfd dup
+   with the path rewritten into the rootfs, /dev/socket/logdw is a
+   supervisor datagram sink (accept-and-discard; no guest logd yet),
+   and repeated identical syscall log lines are suppressed with a
+   count so guest loops cannot explode the log. binder: log lines
+   are never suppressed.
+
 ## Core idea: deferred seccomp notifications are blocking ioctls
 
 Every guest syscall already traps to the single-threaded supervisor

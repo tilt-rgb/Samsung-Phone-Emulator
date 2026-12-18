@@ -48,6 +48,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -316,9 +317,33 @@ static void normalize_guest(const char *base, const char *path, char *out,
 /* ------------------------------------------------------------------ */
 struct loaded {
     uintptr_t base, entry, phdr;
+    uintptr_t map_lo, map_hi; /* mapped VA range of this image */
     int phnum;
     char interp[PATH_MAX];
 };
+
+/* VA ranges of the currently running guest prog/interp images in
+ * this process (fork copies them; exec updates them). An ET_EXEC
+ * guest must load at its fixed VA: if that collides with the
+ * previous guest image (exec of the same static binary, or a static
+ * prog exec'ing another static prog at 0x400000), the old image is
+ * unmapped and the load retried -- real execve replaces the whole
+ * address space, so this is the correct semantics. It must NOT
+ * collide with skernel's own image: the aarch64 build is therefore
+ * -static-pie (kernel loads it at a randomized high VA, leaving
+ * 0x400000 free); a plain -static ET_EXEC skernel sits at 0x400000
+ * itself and every static guest exec fails EEXIST (P3 on-device
+ * bug, binder_test exit 126 "File exists"). */
+static uintptr_t g_prev_lo[2], g_prev_hi[2]; /* [0]=prog [1]=interp */
+static void record_prev_images(const struct loaded *prog,
+                               const struct loaded *interp) {
+    g_prev_lo[0] = prog->map_lo; g_prev_hi[0] = prog->map_hi;
+    if (interp != prog) {
+        g_prev_lo[1] = interp->map_lo; g_prev_hi[1] = interp->map_hi;
+    } else {
+        g_prev_lo[1] = g_prev_hi[1] = 0;
+    }
+}
 
 /* Read whole host file into anonymous memory. Returns ptr or NULL,
  * sets *err to -errno. */
@@ -385,6 +410,27 @@ static int load_elf_raw(const char *host_path, struct loaded *out) {
                   PROT_READ | PROT_WRITE,
                   MAP_PRIVATE | MAP_ANONYMOUS | (fixed ? MAP_FIXED_NOREPLACE : 0),
                   -1, 0);
+    if (fixed && mem == -EEXIST) {
+        /* Collision with the previous guest image? Unmap it (execve
+         * replaces the address space) and retry once. Collision with
+         * anything else (skernel itself if built non-PIE, arena,
+         * altstack) stays EEXIST -- we cannot relocate ET_EXEC. */
+        int unmapped = 0;
+        for (int i = 0; i < 2; i++) {
+            if (g_prev_hi[i] > g_prev_lo[i] && lo < g_prev_hi[i] &&
+                g_prev_lo[i] < lo + span) {
+                RS(__NR_munmap, (long)g_prev_lo[i],
+                   (long)(g_prev_hi[i] - g_prev_lo[i]));
+                g_prev_lo[i] = g_prev_hi[i] = 0;
+                unmapped = 1;
+            }
+        }
+        if (unmapped)
+            mem = RS(__NR_mmap, (long)lo, (long)span,
+                     PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                     -1, 0);
+    }
     if (mem < 0 && mem > -4096) {
         RS(__NR_munmap, (long)img, (long)len);
         return (int)mem;
@@ -407,6 +453,8 @@ static int load_elf_raw(const char *host_path, struct loaded *out) {
         if (r < 0) { RS(__NR_munmap, (long)img, (long)len); return (int)r; }
     }
     out->base = bias;
+    out->map_lo = (uintptr_t)mem;
+    out->map_hi = (uintptr_t)mem + span;
     out->entry = bias + eh->e_entry;
     /* PT_PHDR if present, else first PT_LOAD vaddr + e_phoff
      * (ET_EXEC static binaries: lo is 0x400000, not 0) */
@@ -635,6 +683,34 @@ static int guest_exec(const char *guest_abs, char **argv, char **envp,
         normalize_guest("/", interp, abs_interp, sizeof(abs_interp));
         return guest_exec(abs_interp, new_argv, envp, depth + 1);
     }
+    /* Copy argv/envp strings out of the old image first: loading an
+     * ET_EXEC prog may unmap the previous image (see load_elf_raw),
+     * and argv strings can live in its .rodata. */
+    {
+        size_t total = 0;
+        for (int i = 0; i < argc; i++) total += xstrlen(argv[i]) + 1;
+        for (int i = 0; i < envc; i++) total += xstrlen(envp[i]) + 1;
+        size_t ptrs = (size_t)(argc + envc + 2) * sizeof(char *);
+        long buf = RS(__NR_mmap, 0, (long)(ptrs + total + 4096),
+                      PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (buf < 0 && buf > -4096) return (int)buf;
+        char **na = (char **)buf;
+        char **ne = na + argc + 1;
+        char *s = (char *)buf + ptrs;
+        for (int i = 0; i < argc; i++) {
+            size_t l = xstrlen(argv[i]) + 1;
+            memcpy(s, argv[i], l); na[i] = s; s += l;
+        }
+        na[argc] = NULL;
+        for (int i = 0; i < envc; i++) {
+            size_t l = xstrlen(envp[i]) + 1;
+            memcpy(s, envp[i], l); ne[i] = s; s += l;
+        }
+        ne[envc] = NULL;
+        argv = na;
+        envp = ne;
+    }
     struct loaded prog, interp;
     r = load_elf_raw(host, &prog);
     if (r < 0) return r;
@@ -662,6 +738,7 @@ static int guest_exec(const char *guest_abs, char **argv, char **envp,
      * leak (documented P2 limitation). Other threads, if any, keep
      * running old code -- exec from a multithreaded guest is not
      * fully supported yet. */
+    record_prev_images(&prog, prog.interp[0] ? &interp : &prog);
     close_cloexec_fds();
     reset_signals();
     if (g_shared && g_shared->magic == SHARED_MAGIC) {
@@ -3786,6 +3863,100 @@ static int status_to_rc(int status, pid_t pid, int is_initial) {
     return 1;
 }
 
+/* --- unix sockets: translate guest paths, fake logd sink ----------
+ * Without this, guest connect("/dev/socket/logdw") reaches the HOST
+ * logd (fd 4 writev loop in the P3 hang: liblog logging
+ * "Waited for servicemanager.ready..." to the Motorola logd), and
+ * connect("/dev/socket/property_service") would talk to host init.
+ * The supervisor performs connect/bind itself on a pidfd_getfd dup
+ * of the guest socket (same underlying socket) with the path
+ * rewritten into the rootfs. /dev/socket/logdw{,r} is served by a
+ * supervisor sink listener inside the rootfs that accepts and
+ * discards: guest has no logd yet, and liblog must not loop. */
+static int g_logdw_listen = -1;
+static int g_logdw_clients[32];
+static void logdw_sink_setup(void) {
+    char dir[PATH_MAX], path[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/dev/socket", g_rootfs);
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s/dev", g_rootfs);
+    mkdir(tmp, 0755);
+    mkdir(dir, 0755);
+    for (int i = 0; i < 32; i++) g_logdw_clients[i] = -1;
+    /* one listener bound as logdw; logdr connects get ENOENT via
+     * rootfs translation (no reader daemon yet, fails fast) */
+    snprintf(path, sizeof(path), "%s/logdw", dir);
+    unlink(path);
+    int s = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (s < 0) return;
+    struct sockaddr_un un;
+    memset(&un, 0, sizeof(un));
+    un.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(un.sun_path)) { close(s); return; }
+    strcpy(un.sun_path, path);
+    if (bind(s, (struct sockaddr *)&un, sizeof(un)) < 0) {
+        close(s);
+        return;
+    }
+    chmod(path, 0666);
+    g_logdw_listen = s; /* datagram: recv in supervise loop discards */
+}
+static void logdw_sink_drain(void) {
+    if (g_logdw_listen < 0) return;
+    char buf[8192];
+    while (recv(g_logdw_listen, buf, sizeof(buf), MSG_DONTWAIT) > 0)
+        ;
+}
+static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
+                                  struct tracee *t, int is_bind) {
+    struct sockaddr_un un;
+    memset(&un, 0, sizeof(un));
+    size_t len = req->data.args[2];
+    if (len > sizeof(un)) len = sizeof(un);
+    if (len < sizeof(sa_family_t) ||
+        child_read(req->pid, req->data.args[1], &un, len) < 0) {
+        respond_continue(nfd, req);
+        return;
+    }
+    if (un.sun_family != AF_UNIX || un.sun_path[0] != '/') {
+        /* abstract sockets and non-unix: host namespace for now;
+         * abstract names could collide with host services, log it */
+        if (un.sun_family == AF_UNIX)
+            fprintf(g_log, "  unix: abstract %s -> host namespace\n",
+                    is_bind ? "bind" : "connect");
+        respond_continue(nfd, req);
+        return;
+    }
+    un.sun_path[sizeof(un.sun_path) - 1] = 0;
+    char guest_abs[PATH_MAX];
+    normalize_guest(t->cwd, un.sun_path, guest_abs, sizeof(guest_abs));
+    char host[PATH_MAX];
+    if (resolve_guest_buf(guest_abs, 0, host, sizeof(host)) < 0 ||
+        strlen(host) >= sizeof(un.sun_path)) {
+        respond(nfd, req, 0, -ENAMETOOLONG, 0);
+        return;
+    }
+    int sfd = pidfd_getfd_from(t->tgid, (int)req->data.args[0]);
+    if (sfd < 0) {
+        respond(nfd, req, 0, sfd, 0);
+        return;
+    }
+    struct sockaddr_un hun;
+    memset(&hun, 0, sizeof(hun));
+    hun.sun_family = AF_UNIX;
+    strcpy(hun.sun_path, host);
+    if (is_bind) unlink(host);
+    int r = is_bind ? bind(sfd, (struct sockaddr *)&hun, sizeof(hun))
+                    : connect(sfd, (struct sockaddr *)&hun, sizeof(hun));
+    int e = errno;
+    close(sfd);
+    fprintf(g_log, "  unix: %s(%s) -> %s : %s\n",
+            is_bind ? "bind" : "connect", guest_abs, host,
+            r == 0 ? "ok" : strerror(e));
+    if (r == 0) respond(nfd, req, 0, 0, 0);
+    else respond(nfd, req, 0, -e, 0);
+}
+
 /* Multi-tracee supervisor: clone/fork children inherit the filter and
  * report to the same listener. We are a subreaper, so orphaned guest
  * descendants reparent here and get reaped. Exit when the initial
@@ -3797,6 +3968,13 @@ static int supervise(int nfd, pid_t initial) {
     sigaction(SIGCHLD, &sa, NULL); /* no SA_RESTART: poll must wake */
     long notifies = 0;
     char last_syscall[128] = "(none yet)";
+    /* repeated-syscall log suppression: a guest tight loop
+     * (futex/getuid/writev in the P3 hang) must not explode the log;
+     * binder: lines are separate and never suppressed */
+    pid_t rep_pid = -1;
+    int rep_nr = -1;
+    uint64_t rep_args[3] = { 0, 0, 0 };
+    long rep_count = 0;
     int initial_rc = -1;
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
@@ -3832,6 +4010,7 @@ static int supervise(int nfd, pid_t initial) {
             }
         }
         binder_check_deaths(nfd);
+        logdw_sink_drain();
         struct pollfd pfd = { .fd = nfd, .events = POLLIN };
         int pr = poll(&pfd, 1, 200);
         if (pr < 0) {
@@ -3883,14 +4062,34 @@ static int supervise(int nfd, pid_t initial) {
         if (notifies <= 20 || notifies % 200 == 0)
             fprintf(stderr, "skernel: notify #%ld: [%d] %s\n",
                     notifies, req.pid, syscall_name(nr));
-        fprintf(g_log, "[%d] %s(%#llx, %#llx, %#llx, %#llx, %#llx, %#llx)\n",
-                req.pid, syscall_name(nr),
-                (unsigned long long)req.data.args[0],
-                (unsigned long long)req.data.args[1],
-                (unsigned long long)req.data.args[2],
-                (unsigned long long)req.data.args[3],
-                (unsigned long long)req.data.args[4],
-                (unsigned long long)req.data.args[5]);
+        if ((pid_t)req.pid == rep_pid && nr == rep_nr &&
+            req.data.args[0] == rep_args[0] &&
+            req.data.args[1] == rep_args[1] &&
+            req.data.args[2] == rep_args[2]) {
+            rep_count++;
+            if (rep_count == 4)
+                fprintf(g_log, "[%d] %s ... (repeating, suppressed)\n",
+                        req.pid, syscall_name(nr));
+        } else {
+            if (rep_count > 3)
+                fprintf(g_log, "  ... %ld repeats suppressed\n",
+                        rep_count - 3);
+            rep_pid = req.pid;
+            rep_nr = nr;
+            rep_args[0] = req.data.args[0];
+            rep_args[1] = req.data.args[1];
+            rep_args[2] = req.data.args[2];
+            rep_count = 1;
+            fprintf(g_log,
+                    "[%d] %s(%#llx, %#llx, %#llx, %#llx, %#llx, %#llx)\n",
+                    req.pid, syscall_name(nr),
+                    (unsigned long long)req.data.args[0],
+                    (unsigned long long)req.data.args[1],
+                    (unsigned long long)req.data.args[2],
+                    (unsigned long long)req.data.args[3],
+                    (unsigned long long)req.data.args[4],
+                    (unsigned long long)req.data.args[5]);
+        }
         fflush(g_log);
 #ifdef __NR_readlink
         if (nr == __NR_readlink) {
@@ -4056,6 +4255,10 @@ static int supervise(int nfd, pid_t initial) {
                 respond_continue(nfd, &req);
             }
         }
+        else if (nr == __NR_connect)
+            handle_unix_socket_op(nfd, &req, t, 0);
+        else if (nr == __NR_bind)
+            handle_unix_socket_op(nfd, &req, t, 1);
         else if (nr == __NR_chdir || nr == __NR_fchdir)
             handle_chdir(nfd, &req, t);
         else if (nr == __NR_getcwd)
@@ -4209,6 +4412,7 @@ static void child_run(int sock, const char *guest_prog, char **guest_argv,
     envp[n++] = "TMPDIR=/data/local/tmp";
     envp[n++] = "SHELL=/system/bin/sh";
     envp[n] = NULL;
+    record_prev_images(&prog, prog.interp[0] ? &interp : &prog);
     int serr = 0;
     uintptr_t sp = build_stack(&prog, &interp, guest_abs, guest_argv,
                                guest_argc, envp, n, &serr);
@@ -4417,6 +4621,15 @@ static void props_init(void) {
     }
     if (!prop_get("ro.property_service.version"))
         prop_set("ro.property_service.version", "2", 1);
+    /* libbinder's defaultServiceManager() blocks in
+     * WaitForProperty("servicemanager.ready","true") logging
+     * "Waited for servicemanager.ready..." until init/servicemanager
+     * sets it -- on device this hung `service list` forever (tight
+     * futex/getuid/writev loop in p3.log) because nothing ever set
+     * it. The supervisor registry answers from the start, so ready
+     * is honest. hwservicemanager.ready likewise for HIDL clients. */
+    prop_set("servicemanager.ready", "true", 1);
+    prop_set("hwservicemanager.ready", "true", 1);
     if (g_nprops == 0) {
         fprintf(stderr, "skernel: no guest properties found in rootfs\n");
         return;
@@ -4546,6 +4759,7 @@ int main(int argc, char **argv) {
     snprintf(g_shared->cwd, sizeof(g_shared->cwd), "/");
 
     props_init();
+    logdw_sink_setup();
 
     int socks[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, socks) < 0) die("socketpair");
