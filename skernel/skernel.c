@@ -2180,6 +2180,13 @@ struct binder_txn_data {
     } data;
 };
 struct binder_ptr_cookie { uint64_t ptr; uint64_t cookie; };
+/* Packed in UAPI: sizeof == 12, cookie at offset 4. Using
+ * binder_ptr_cookie (16) here made BC_REQUEST_DEATH_NOTIFICATION
+ * 0x4010630e instead of libbinder's 0x400c630e; servicemanager's
+ * addService flush [BC_ACQUIRE BC_INCREFS BC_REQUEST_DEATH] (32B)
+ * stopped at 16 consumed and libbinder aborted (P3 device). */
+struct binder_handle_cookie { uint32_t handle; uint64_t cookie; }
+    __attribute__((packed));
 struct binder_pri_desc { int32_t priority; uint32_t desc; };
 struct flat_binder_object {
     uint32_t type;
@@ -2235,9 +2242,9 @@ struct binder_fd_object {
 #define BC_ENTER_LOOPER IOC(IOC_NONE, 'c', 12, 0) /* _IO */
 #define BC_EXIT_LOOPER IOC(IOC_NONE, 'c', 13, 0) /* _IO */
 #define BC_REQUEST_DEATH_NOTIFICATION \
-    IOC(IOC_WRITE, 'c', 14, sizeof(struct binder_ptr_cookie))
+    IOC(IOC_WRITE, 'c', 14, sizeof(struct binder_handle_cookie))
 #define BC_CLEAR_DEATH_NOTIFICATION \
-    IOC(IOC_WRITE, 'c', 15, sizeof(struct binder_ptr_cookie))
+    IOC(IOC_WRITE, 'c', 15, sizeof(struct binder_handle_cookie))
 #define BC_DEAD_BINDER_DONE IOC(IOC_WRITE, 'c', 16, 8)
 #define BC_TRANSACTION_SG IOC(IOC_WRITE, 'c', 17, sizeof(struct binder_txn_data) + 8)
 #define BC_REPLY_SG IOC(IOC_WRITE, 'c', 18, sizeof(struct binder_txn_data) + 8)
@@ -3740,7 +3747,8 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
     }
     unsigned char *wbuf = malloc(wr.write_size ? wr.write_size : 1);
     if (wr.write_size &&
-        child_read(req->pid, wr.write_buffer, wbuf, wr.write_size) < 0) {
+        child_read(req->pid, wr.write_buffer, wbuf, wr.write_size) !=
+            (ssize_t)wr.write_size) {
         free(wbuf);
         respond(nfd, req, 0, -EFAULT, 0);
         return;
@@ -3822,9 +3830,9 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
             adv = 4;
         } else if (bc == BC_REQUEST_DEATH_NOTIFICATION ||
                    bc == BC_CLEAR_DEATH_NOTIFICATION) {
-            struct binder_ptr_cookie pc;
+            struct binder_handle_cookie pc;
             memcpy(&pc, wbuf + wpos + 4, sizeof(pc));
-            struct bhandle *h = bhandle_lookup(p, (uint32_t)pc.ptr);
+            struct bhandle *h = bhandle_lookup(p, pc.handle);
             struct bnode *node = h ? bnode_by_id(h->node) : NULL;
             if (bc == BC_REQUEST_DEATH_NOTIFICATION) {
                 if (node) {
@@ -3862,8 +3870,12 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
         } else if (bc == BC_ACQUIRE_RESULT) {
             adv = 8;
         } else {
-            fprintf(g_log, "  binder: unknown BC %#x at %zu, stopping\n",
-                    bc, wpos);
+            fprintf(g_log, "  binder: unknown BC %#x at %zu/%lld "
+                    "pid %d, stopping; write:", bc, wpos,
+                    (long long)wr.write_size, req->pid);
+            for (size_t i = 0; i < (size_t)wr.write_size && i < 64; i++)
+                fprintf(g_log, " %02x", wbuf[i]);
+            fprintf(g_log, "\n");
             break;
         }
         if (adv == 0 || wpos + adv > (size_t)wr.write_size) break;

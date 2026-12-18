@@ -53,6 +53,9 @@ struct binder_fd_object {
     uint64_t cookie;
 };
 struct binder_ptr_cookie { uint64_t ptr, cookie; };
+/* Packed UAPI: sizeof 12, cookie at offset 4 (not ptr_cookie). */
+struct binder_handle_cookie { uint32_t handle; uint64_t cookie; }
+    __attribute__((packed));
 
 #define BINDER_WRITE_READ IOC(3, 'b', 1, sizeof(struct binder_write_read))
 #define BINDER_SET_MAX_THREADS IOC(1, 'b', 5, 4) /* __u32, kernel UAPI */
@@ -65,8 +68,11 @@ struct binder_ptr_cookie { uint64_t ptr, cookie; };
 #define BC_INCREFS_DONE IOC(1, 'c', 8, sizeof(struct binder_ptr_cookie))
 #define BC_ACQUIRE_DONE IOC(1, 'c', 9, sizeof(struct binder_ptr_cookie))
 #define BC_ENTER_LOOPER IOC(0, 'c', 12, 0) /* _IO, UAPI */
+#define BC_INCREFS IOC(1, 'c', 4, 4)
 #define BC_REQUEST_DEATH_NOTIFICATION \
-    IOC(1, 'c', 14, sizeof(struct binder_ptr_cookie))
+    IOC(1, 'c', 14, sizeof(struct binder_handle_cookie))
+#define BC_CLEAR_DEATH_NOTIFICATION \
+    IOC(1, 'c', 15, sizeof(struct binder_handle_cookie))
 #define BC_DEAD_BINDER_DONE IOC(1, 'c', 16, 8)
 #define BR_TRANSACTION IOC(2, 'r', 2, sizeof(struct binder_txn_data))
 #define BR_REPLY IOC(2, 'r', 3, sizeof(struct binder_txn_data))
@@ -79,6 +85,7 @@ struct binder_ptr_cookie { uint64_t ptr, cookie; };
 #define BR_NOOP IOC(0, 'r', 12, 0) /* _IO, UAPI */
 #define BR_SPAWN_LOOPER IOC(0, 'r', 13, 0) /* _IO, UAPI */
 #define BR_DEAD_BINDER IOC(2, 'r', 15, 8)
+#define BR_CLEAR_DEATH_NOTIFICATION_DONE IOC(2, 'r', 16, 8)
 #define BR_FAILED_REPLY IOC(0, 'r', 17, 0) /* _IO, UAPI */
 #define BR_TRANSACTION_SEC_CTX IOC(2, 'r', 2, sizeof(struct binder_txn_data) + 8)
 #define BINDER_TYPE_BINDER 0x73622a85U
@@ -89,6 +96,7 @@ struct binder_ptr_cookie { uint64_t ptr, cookie; };
 #define INTERFACE_TRANSACTION 0x5f4e5446U
 
 static int g_fd;
+static long g_last_write_consumed;
 static int g_failures;
 #define CHECK(cond, ...) do { \
     if (!(cond)) { printf("FAIL: "); printf(__VA_ARGS__); \
@@ -172,6 +180,7 @@ static int write_read(const unsigned char *w, size_t wsize,
     int rc = ioctl(g_fd, BINDER_WRITE_READ, &wr);
     if (rc < 0) return -1;
     *rused = wr.read_consumed;
+    g_last_write_consumed = wr.write_consumed;
     return 0;
 }
 
@@ -215,7 +224,8 @@ static void validate_br_stream(const unsigned char *r, size_t len,
         else if (br == BR_INCREFS || br == BR_ACQUIRE ||
                  br == BR_RELEASE || br == BR_DECREFS)
             n = 4 + sizeof(struct binder_ptr_cookie);
-        else if (br == BR_DEAD_BINDER)
+        else if (br == BR_DEAD_BINDER ||
+                 br == BR_CLEAR_DEATH_NOTIFICATION_DONE)
             n = 12;
         else if (br == BR_TRANSACTION_COMPLETE || br == BR_NOOP ||
                  br == BR_SPAWN_LOOPER || br == BR_DEAD_REPLY ||
@@ -264,6 +274,8 @@ static size_t handle_br(const unsigned char *r, size_t len,
         if (br == BR_ACQUIRE) queue_cmd(BC_ACQUIRE_DONE, &pc, sizeof(pc));
         return 4 + sizeof(pc);
     }
+    if (br == BR_CLEAR_DEATH_NOTIFICATION_DONE)
+        return 12;
     if (br == BR_DEAD_BINDER) {
         uint64_t cookie;
         memcpy(&cookie, r + 4, 8);
@@ -941,7 +953,10 @@ int main(int argc, char **argv) {
      * libbinder's switch matches. */
     CHECK(BR_TRANSACTION_COMPLETE == 0x7206 &&
           BC_ENTER_LOOPER == 0x630c &&
-          BR_SPAWN_LOOPER == 0x720d,
+          BR_SPAWN_LOOPER == 0x720d &&
+          BC_REQUEST_DEATH_NOTIFICATION == 0x400c630e &&
+          BC_CLEAR_DEATH_NOTIFICATION == 0x400c630f &&
+          sizeof(struct binder_handle_cookie) == 12,
           "BC/BR _IO encodings match kernel UAPI");
 
     /* Sync txn sent via flush (libbinder talkWithDriver shape
@@ -1074,8 +1089,46 @@ int main(int argc, char **argv) {
     CHECK(rc == 0 && handle != 0, "getService test.echo handle=%u",
           handle);
     if (!handle) return 1;
-    /* acquire strong ref like BpBinder */
-    queue_cmd(BC_ACQUIRE, &handle, 4);
+    /* Servicemanager addService flush shape: BC_ACQUIRE +
+     * BC_INCREFS + BC_REQUEST_DEATH_NOTIFICATION == 32 bytes,
+     * must be fully consumed (device: consumed 16, abort). */
+    {
+        unsigned char w[32]; size_t wl = 0;
+        uint32_t bc;
+        bc = BC_ACQUIRE; memcpy(w + wl, &bc, 4); wl += 4;
+        memcpy(w + wl, &handle, 4); wl += 4;
+        bc = BC_INCREFS; memcpy(w + wl, &bc, 4); wl += 4;
+        memcpy(w + wl, &handle, 4); wl += 4;
+        struct binder_handle_cookie hc = { handle, 0x1234 };
+        bc = BC_REQUEST_DEATH_NOTIFICATION;
+        memcpy(w + wl, &bc, 4); wl += 4;
+        memcpy(w + wl, &hc, sizeof(hc)); wl += sizeof(hc);
+        size_t rused = 0;
+        int wrc = write_read(w, wl, g_rbuf, 0, &rused); /* flush */
+        CHECK(wrc == 0 && wl == 32 && g_last_write_consumed == 32,
+              "addService flush 32B fully consumed (%ld)",
+              g_last_write_consumed);
+        size_t pos = 0;
+        while (pos + 4 <= rused) {
+            int d = 0; struct parcel dummy = { 0 };
+            pos += handle_br(g_rbuf + pos, rused - pos, &dummy, &d);
+        }
+        /* clear it again (also exercises BC_CLEAR encoding) */
+        unsigned char cw[16]; size_t cl = 0;
+        bc = BC_CLEAR_DEATH_NOTIFICATION;
+        memcpy(cw + cl, &bc, 4); cl += 4;
+        memcpy(cw + cl, &hc, sizeof(hc)); cl += sizeof(hc);
+        rused = 0;
+        wrc = write_read(cw, cl, g_rbuf, 0, &rused); /* flush */
+        CHECK(wrc == 0 && g_last_write_consumed == 16,
+              "clear death notification consumed (%ld)",
+              g_last_write_consumed);
+        pos = 0;
+        while (pos + 4 <= rused) {
+            int d = 0; struct parcel dummy = { 0 };
+            pos += handle_br(g_rbuf + pos, rused - pos, &dummy, &d);
+        }
+    }
 
     /* echo transaction with fd passing */
     int pipefd[2];
@@ -1107,7 +1160,7 @@ int main(int argc, char **argv) {
     close(pipefd[0]);
 
     /* death notification */
-    struct binder_ptr_cookie pc = { handle, 0xdeadbeef };
+    struct binder_handle_cookie pc = { handle, 0xdeadbeef };
     queue_cmd(BC_REQUEST_DEATH_NOTIFICATION, &pc, sizeof(pc));
     memset(&in, 0, sizeof(in));
     p_token(&in, "test.IEcho");
