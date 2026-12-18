@@ -3871,6 +3871,71 @@ reply:
     bproc_queue_txn(from, reply);
 }
 
+/* HIDL IServiceManager (hwbinder handle 0) fallback, fix7.
+ * Guest libhidlbase proof (SM-S911B): BpHwServiceManager
+ * _hidl_getTransport transacts code 3, _hidl_registerPassthrough
+ * Client code 8, both sync (flags 0); request = interface token +
+ * two hidl_string (16B struct + embedded bytes); reply =
+ * hardware::Status (i32 exception, 0 = ok) then, for getTransport,
+ * writeUint8 transport (EMPTY=0, HWBINDER=1, PASSTHROUGH=2).
+ * Real hwservicemanager claims domain 1 and sets ready=true but
+ * segfaults (exit 139) before answering, so libgui never dlopens
+ * the fake mapper. Controlled fallback: supervisor answers only
+ * getTransport/registerPassthroughClient for the graphics mapper;
+ * everything else still routes to the real hwservicemanager. */
+static int hw_scan_strings(const unsigned char *data, size_t size,
+                           char *name, size_t name_cap,
+                           char *inst, size_t inst_cap) {
+    name[0] = inst[0] = 0;
+    int found = 0;
+    size_t i = 0;
+    while (i < size) {
+        if (data[i] < 0x21 || data[i] > 0x7e) { i++; continue; }
+        size_t j = i;
+        while (j < size && data[j] >= 0x21 && data[j] <= 0x7e) j++;
+        size_t len = j - i;
+        if (len >= 4 && j < size && data[j] == 0) {
+            char buf[192];
+            if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+            memcpy(buf, data + i, len);
+            buf[len] = 0;
+            if (strstr(buf, "::") && !name[0] &&
+                !strstr(buf, "IServiceManager")) {
+                snprintf(name, name_cap, "%s", buf);
+                found++;
+            } else if (name[0] && !inst[0] &&
+                       !strstr(buf, "::")) {
+                snprintf(inst, inst_cap, "%s", buf);
+                found++;
+            }
+        }
+        i = j;
+    }
+    return found;
+}
+
+static void hw_reply_status(struct bproc *from, struct btxn *txn,
+                            int with_transport, int transport) {
+    struct parcel_wr w = { 0 };
+    parcel_wr_i32(&w, 0); /* hardware::Status ok */
+    if (with_transport)
+        parcel_wr_i32(&w, transport); /* writeUint8 = i32 slot */
+    if (txn->flags & TF_ONE_WAY) { free(w.data); return; }
+    struct btxn *reply = calloc(1, sizeof(*reply));
+    reply->id = g_next_txn_id++;
+    reply->domain = 1;
+    reply->from_tgid = 0;
+    reply->to_tgid = from->tgid;
+    reply->to_tid = txn->from_tid;
+    reply->code = txn->code;
+    reply->is_reply = 1;
+    reply->pre_transformed = 1;
+    reply->data = w.data;
+    reply->data_size = w.size;
+    reply->offsets = malloc(8);
+    bproc_queue_txn(from, reply);
+}
+
 /* Route a BC_TRANSACTION. Appends BR command(s) to out; returns
  * bytes appended. */
 static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
@@ -3921,6 +3986,34 @@ static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
             binder_proc_gone(g_ctx_mgr[from->domain]))
             binder_proc_died(nfd, g_ctx_mgr[from->domain]);
         pid_t mgr = g_ctx_mgr[from->domain];
+        if (from->domain == 1) {
+            char hwname[192], hwinst[96];
+            hw_scan_strings(txn->data, txn->data_size,
+                            hwname, sizeof(hwname),
+                            hwinst, sizeof(hwinst));
+            fprintf(stderr, "hw: txn code=%u flags=%x from=%d "
+                    "name=%s inst=%s mgr=%d data=%zu\n",
+                    tr->code, tr->flags, from->tgid,
+                    hwname[0] ? hwname : "?", hwinst[0] ? hwinst : "?",
+                    mgr, txn->data_size);
+            fprintf(g_log, "  hw: txn code=%u from=%d name=%s "
+                    "inst=%s mgr=%d\n", tr->code, from->tgid,
+                    hwname, hwinst, mgr);
+            if ((tr->code == 3 || tr->code == 8) &&
+                strstr(hwname, "graphics.mapper")) {
+                fprintf(stderr, "hw: %s(%s/%s) -> %s "
+                        "(supervisor fallback)\n",
+                        tr->code == 3 ? "getTransport"
+                                      : "registerPassthroughClient",
+                        hwname, hwinst,
+                        tr->code == 3 ? "passthrough" : "ok");
+                hw_reply_status(from, txn, tr->code == 3, 2);
+                btxn_free(txn);
+                uint32_t br = BR_TRANSACTION_COMPLETE;
+                if (cap >= 4) memcpy(out, &br, 4);
+                return cap >= 4 ? 4 : 0;
+            }
+        }
         if (mgr && from->domain == 0 &&
             (tr->code == 1 || tr->code == 2)) {
             /* Virtual SurfaceFlinger cannot register with the real
@@ -4136,6 +4229,8 @@ static void binder_proc_died(int nfd, pid_t tgid) {
         if (g_ctx_mgr[d] == tgid) {
             fprintf(g_log, "  binder: context manager %d (domain %d) "
                     "gone\n", tgid, d);
+            fprintf(stderr, "hw: context manager %d domain %d gone\n",
+                    tgid, d);
             g_ctx_mgr[d] = 0;
             g_ctx_mgr_ptr[d] = 0;
             g_ctx_mgr_cookie[d] = 0;
@@ -4759,6 +4854,7 @@ static void handle_openat(int nfd, struct seccomp_notif *req,
      * tail filled with startup openat spam). Mirror to stderr. */
     if (strstr(guest_abs, "vintf") || strstr(guest_abs, "manifest") ||
         strstr(guest_abs, "mapper") || strstr(guest_abs, "gralloc") ||
+        strstr(guest_abs, "hwservice") || strstr(guest_abs, "selinux") ||
         strstr(guest_abs, "/lib64/hw/") || strstr(guest_abs, "/lib/hw/"))
         fprintf(stderr, "skernel: hal-open %s -> %s\n", guest_abs,
                 fd < 0 ? strerror(saved) : "ok");
@@ -4790,6 +4886,7 @@ static void handle_path_op(int nfd, struct seccomp_notif *req,
                                      host, sizeof(host));
     if (strstr(guest_abs, "vintf") || strstr(guest_abs, "manifest") ||
         strstr(guest_abs, "mapper") || strstr(guest_abs, "gralloc") ||
+        strstr(guest_abs, "hwservice") || strstr(guest_abs, "selinux") ||
         strstr(guest_abs, "/lib64/hw/") || strstr(guest_abs, "/lib/hw/"))
         fprintf(stderr, "skernel: hal-path %s %s pc=%d\n",
                 syscall_name(nr), guest_abs, (int)pc);

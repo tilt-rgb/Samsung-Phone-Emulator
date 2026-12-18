@@ -232,7 +232,8 @@ public class MainActivity extends Activity {
                         + "|sf: (dequeue|request|connect)"
                         + "|guestlog|passthrough|dlopen|hal-open|hal-path"
                         + "|sku |check exit|rootfs-version|hwservicemanager"
-                        + "|transport|waited|could not|missing|killed",
+                        + "|transport|waited|could not|missing|killed"
+                        + "|hw: |context manager|killed by signal",
                 java.util.regex.Pattern.CASE_INSENSITIVE);
         // fix4 photo: DIAG tail was startup openat(mapper@*.so)
         // spam; decisive lines (guestlog/passthrough/hal-open)
