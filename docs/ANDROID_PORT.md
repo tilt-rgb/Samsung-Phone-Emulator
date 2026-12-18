@@ -163,6 +163,32 @@ UFS 3.1) in the 8 GB RAM variant. Assessment:
 - **Storage**: 256 GB UFS 3.1 is enough for firmware inputs plus the guest
   disk image, with room to spare if the image is kept sparse.
 
+## Alternative considered: iDroid-style, no root
+
+[tiann/iDroid](https://github.com/tiann/iDroid) runs unmodified iOS userspace
+on Android without root or a hypervisor — but it does not virtualize
+hardware or run Apple's kernel. A shim (`ikernel`) replaces XNU: guest
+processes are real Linux processes in the app sandbox, their syscalls are
+intercepted with seccomp and answered by the shim, and Metal is translated
+to Vulkan.
+
+The equivalent for Samsung stock firmware would not be a port of this
+emulator at all. It would be a new compatibility layer that replaces the
+guest Linux kernel and answers everything Samsung's userspace asks of it:
+binder, SELinux policy enforcement, dma-buf/ION, KGSL and display HAL
+ioctls, audio/sensor/camera HALs, KeyMint/StrongBox, RKP/Knox checks, and
+so on. Native speed and no root are real advantages, and RAM is shared
+with the host instead of duplicated in a guest. But the scope is larger
+than the KVM port, almost none of this emulator's SoC/kernel-chain work
+carries over (the Adreno front end and device models are the main reusable
+parts), and Samsung's HAL/RKP surface is the hardest part of the firmware
+to fake convincingly. It is recorded here as a possible separate project,
+not as a shortcut for this port.
+
+For reference, iDroid itself currently lists some Snapdragon 7 Gen 4
+models as failing its GPU check, so even it may not run accelerated on the
+target Edge 70 today.
+
 ## Open questions for the host device
 
 - Does the Edge 70 expose `/dev/kvm` (adb checks pending), and is the
