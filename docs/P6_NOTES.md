@@ -126,3 +126,34 @@ weak alive-only PASS. Root causes/fixes:
   requires ALIVE + frame delta >= 10.
 - VM: frame_test PASS 90, binder_test PASSED (registry now
   4 virtual services incl. SurfaceFlingerAIDL + audio dummy).
+
+## P6 fix1 on-device + fix2 diagnostics (2026-12-18 evening)
+
+Fix1 retest: props updated in area, checkService(SurfaceFlinger)
+and getService(SurfaceFlingerAIDL/SurfaceFlinger) found,
+`sf: setPowerMode accepted`, `sf: getDynamicDisplayInfo code=14
+-> 1080x2340 60Hz mode0`. Then no createSurface/QMG/frame
+visible, screen stayed P5 gradient, shell reported `Killed`,
+`bootanimation exit=137`, `P6-BOOTANIM FAIL` (ALIVE=0: dead
+before the 12s check, SIGKILL, not the script's SIGTERM).
+Guest disassembly: display-init calls getPhysicalDisplayIds ->
+getPhysicalDisplayToken -> setDisplayPowerMode(2) ->
+getActiveDisplayMode; on failure it logs `getActiveDisplayMode
+fail`/`dtoken is null` and returns -1 (thread dies, main stays
+in joinThreadPool). Bp codes 3/6/7/9/14 and the
+DynamicDisplayInfo/DisplayMode/HdrCapabilities parcel shapes
+were re-verified against guest libgui readFromParcel and match
+the supervisor replies. The fix1 DIAG plain last-40 slice cut
+the sf: virt/guestlog lines, so the exact stop point was not
+visible in one photo.
+
+Fix2 is diagnostics-first: supervisor logs `sf: reply kind/code/
+bytes/oneway` for every SF/client txn, spin report prints the
+syscall nr, BootAnimation guestlog mirrors at any prio>=3,
+hal-open also mirrors /sys/class/lcd, /sys/class/sec and
+allocator opens; app DIAG tier-1 selection keeps SF txn/
+guestlog/P6/death lines (last 36) plus 10 tier-2 lines in
+chronological order; p6-test prints timestamped liveness every
+2s so early SIGKILL vs alive-no-draw is distinguishable.
+Rootfs version `p6-bootanim-fix2-diag`. VM: frame_test PASS
+90 frames, binder_test PASSED.

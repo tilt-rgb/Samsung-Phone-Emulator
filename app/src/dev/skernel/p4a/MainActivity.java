@@ -297,11 +297,35 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
             // log file unreadable: stdout hits still shown
         }
-        int from = Math.max(0, hits.size() - 40);
+        // P6 fix2: fix1 photo DIAG tail was startup/hal-open/spin
+        // lines; sf: virt + guestlog BootAnimation lines were cut
+        // by the plain last-40 slice. Tier-1 lines (SF txns,
+        // guestlog, P6 markers, death) always survive; tier-2
+        // fills the rest. Chronological order preserved.
+        java.util.regex.Pattern tier1 = java.util.regex.Pattern.compile(
+                "sf: (virt|reply|createSurface|setTransactionState|frame #"
+                + "|getDynamicDisplayInfo|setPowerMode|layerState|bufferData"
+                + "|release|transactionCompleted|unhandled)"
+                + "|guestlog.*BootAnimation|P6-|bootanimation (pid|exit)"
+                + "|hal-open.*(qmg|PowerOn|lcd|sec/led)|skernel-(mapper|allocator)"
+                + "|fatal|killed|signal|spin:|spin report|rootfs-version"
+                + "|checkService\\(SurfaceFlinger|getService\\(SurfaceFlinger",
+                java.util.regex.Pattern.CASE_INSENSITIVE);
+        java.util.ArrayList<Integer> keep = new java.util.ArrayList<Integer>();
+        int t1 = 0;
+        for (int i = hits.size() - 1; i >= 0 && t1 < 36; i--) {
+            if (tier1.matcher(hits.get(i)).find()) { keep.add(i); t1++; }
+        }
+        int t2 = 0;
+        for (int i = hits.size() - 1; i >= 0 && t2 < 10; i--) {
+            if (!keep.contains(i)) { keep.add(i); t2++; }
+        }
+        java.util.Collections.sort(keep);
         log("==== DIAG (skernel exit=" + rc + ", notify spam filtered="
-                + lastNotifySpam + ", showing last " + (hits.size() - from)
-                + "/" + hits.size() + " relevant lines) ====");
-        for (int i = from; i < hits.size(); i++) log("DIAG " + hits.get(i));
+                + lastNotifySpam + ", showing " + keep.size()
+                + "/" + hits.size() + " relevant lines, tier1=" + t1
+                + ") ====");
+        for (int i : keep) log("DIAG " + hits.get(i));
         log("==== DIAG END (screenshot this block) ====");
     }
 

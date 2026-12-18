@@ -4601,6 +4601,14 @@ static void binder_virt_txn(int nfd, struct bproc *from,
         parcel_wr_i32(&w, 0);
     }
 reply:
+    /* P6 fix2: every SF/client txn + reply size on stderr so one
+     * DIAG photo shows createConnection/createSurface/apply
+     * order (fix1 photo DIAG tail cut sf: virt lines). GBP
+     * dequeue/queue excluded: per-frame spam. */
+    if (node->virt == VIRT_SF || node->virt == VIRT_SF_CLIENT)
+        fprintf(stderr, "sf: reply kind=%d code=%u bytes=%zu "
+                "oneway=%d to %d\n", node->virt, txn->code, w.size,
+                !!(txn->flags & TF_ONE_WAY), from->tgid);
     if (txn->flags & TF_ONE_WAY) {
         free(w.data);
         return;
@@ -5739,7 +5747,10 @@ static void handle_openat(int nfd, struct seccomp_notif *req,
         strstr(guest_abs, "/lib64/hw/") || strstr(guest_abs, "/lib/hw/") ||
         strstr(guest_abs, ".qmg") || strstr(guest_abs, "PowerOn") ||
         strstr(guest_abs, "bootanimation") || strstr(guest_abs, "/efs/") ||
-        strstr(guest_abs, "chameleon") || strstr(guest_abs, "/data/system/b2b"))
+        strstr(guest_abs, "chameleon") || strstr(guest_abs, "/data/system/b2b") ||
+        strstr(guest_abs, "/sys/class/lcd") ||
+        strstr(guest_abs, "/sys/class/sec") ||
+        strstr(guest_abs, "allocator"))
         fprintf(stderr, "skernel: hal-open %s -> %s\n", guest_abs,
                 fd < 0 ? strerror(saved) : "ok");
     if (fd < 0) {
@@ -6126,14 +6137,16 @@ static void spin_report(const char *why) {
                 (best < 0 || g_spin[i].count > g_spin[best].count))
                 best = i;
         if (best < 0) break;
-        fprintf(stderr, "skernel:   pid %d %s x%ld args %#llx %#llx %#llx\n",
+        fprintf(stderr, "skernel:   pid %d %s(nr%d) x%ld args %#llx %#llx %#llx\n",
                 g_spin[best].pid, syscall_name(g_spin[best].nr),
+                g_spin[best].nr,
                 g_spin[best].count,
                 (unsigned long long)g_spin[best].a[0],
                 (unsigned long long)g_spin[best].a[1],
                 (unsigned long long)g_spin[best].a[2]);
-        fprintf(g_log, "  spin: pid %d %s x%ld args %#llx %#llx %#llx\n",
+        fprintf(g_log, "  spin: pid %d %s(nr%d) x%ld args %#llx %#llx %#llx\n",
                 g_spin[best].pid, syscall_name(g_spin[best].nr),
+                g_spin[best].nr,
                 g_spin[best].count,
                 (unsigned long long)g_spin[best].a[0],
                 (unsigned long long)g_spin[best].a[1],
@@ -6240,7 +6253,8 @@ static void logdw_sink_drain(void) {
         char tagbuf[128], msgbuf[1024];
         snprintf(tagbuf, sizeof(tagbuf), "%.*s", (int)taglen, tag);
         snprintf(msgbuf, sizeof(msgbuf), "%.*s", (int)msglen, msg);
-        int hal_log = prio >= 4 &&
+        int hal_log = (prio >= 3 &&
+             strcasestr(tagbuf, "BootAnimation")) || (prio >= 4 &&
             (strcasestr(tagbuf, "mapper") || strcasestr(tagbuf, "hidl") ||
              strcasestr(tagbuf, "vintf") || strcasestr(tagbuf, "gralloc") ||
              strcasestr(msgbuf, "passthrough") ||
@@ -6255,7 +6269,7 @@ static void logdw_sink_drain(void) {
               * INFO under BootAnimation; invisible in photo. */
              strcasestr(tagbuf, "BootAnimation") ||
              strcasestr(msgbuf, "BootAnimation") ||
-             strcasestr(msgbuf, "bootanim"));
+             strcasestr(msgbuf, "bootanim")));
         if (prio >= 5 || hal_log)
             fprintf(stderr, "guestlog %s/%.*s (%d): %.*s\n", pname,
                     (int)taglen, tag, pid, (int)msglen, msg);
