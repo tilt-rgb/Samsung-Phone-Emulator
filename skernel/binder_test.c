@@ -396,12 +396,12 @@ static int poll_idle_ok(void) {
 static char g_server_obj;
 #define SERVER_PTR ((uint64_t)&g_server_obj)
 
-static void server_main(int ready_pipe) {
+static void server_main(int ready_pipe, const char *svc_name) {
     if (open_binder() < 0) _exit(2);
     /* addService("test.echo", this) via supervisor registry */
     struct parcel in = { 0 }, reply = { 0 };
     p_token(&in, "android.os.IServiceManager");
-    p_string16(&in, "test.echo");
+    p_string16(&in, svc_name);
     p_binder_obj(&in, SERVER_PTR, SERVER_PTR);
     p_i32(&in, 0); /* allowIsolated */
     p_i32(&in, 8); /* dumpPriority DEFAULT */
@@ -410,7 +410,7 @@ static void server_main(int ready_pipe) {
         printf("server: addService rc=%d\n", rc);
         _exit(3);
     }
-    printf("server: registered test.echo\n");
+    printf("server: registered %s\n", svc_name);
     fflush(stdout);
     if (write(ready_pipe, "R", 1) != 1) _exit(4);
     /* looper */
@@ -559,6 +559,25 @@ static void *ctx_threadpool(void *arg) {
                 printf("ctx: txn code=%u target.ptr=%#llx from %d\n",
                        tr.code, (unsigned long long)tr.target.ptr,
                        tr.sender_pid);
+                /* Kernel delivers handle-0 txns with the context
+                 * object's ptr/cookie; 0/0 makes libbinder skip
+                 * onTransact (empty servicemanager table). */
+                if (tr.target.ptr != SERVER_PTR ||
+                    tr.cookie != SERVER_PTR) {
+                    printf("FAIL: ctx target ptr/cookie %#llx/%#llx "
+                           "want %#llx\n",
+                           (unsigned long long)tr.target.ptr,
+                           (unsigned long long)tr.cookie,
+                           (unsigned long long)SERVER_PTR);
+                    fflush(stdout);
+                    _exit(8);
+                }
+                if (br == BR_TRANSACTION_SEC_CTX) {
+                    uint64_t ctx_addr;
+                    memcpy(&ctx_addr, r + pos + 4 + sizeof(tr), 8);
+                    printf("ctx: secctx=%s\n", (const char *)ctx_addr);
+                    fflush(stdout);
+                }
                 fflush(stdout);
                 uint64_t buf = tr.data.ptr.buffer;
                 uint32_t fbc = BC_FREE_BUFFER;
@@ -703,7 +722,70 @@ static void *affinity_looper(void *arg) {
     return NULL;
 }
 
-int main(void) {
+static int register_mode(void) {
+    /* Register a service with whoever owns handle 0 (real
+     * servicemanager in p3-test) from a child, then list/check
+     * from this process: separates registration failure from
+     * caller-visibility filtering. "power" has a plat
+     * service_contexts entry, unlike an invented name. */
+    int ready[2];
+    if (pipe(ready) < 0) return 1;
+    pid_t server = fork();
+    if (server == 0) {
+        close(ready[0]);
+        server_main(ready[1], "power");
+        _exit(0);
+    }
+    close(ready[1]);
+    char ch;
+    if (read(ready[0], &ch, 1) != 1) {
+        printf("register: server did not register\n");
+        return 1;
+    }
+    if (open_binder() < 0) return 1;
+    struct parcel in = { 0 }, reply = { 0 };
+    p_token(&in, "android.os.IServiceManager");
+    p_i32(&in, 8); /* dumpPriority */
+    int rc = transact(0, 4, &in, &reply, 0);
+    printf("register: listServices rc=%d bytes=%zu ints=%d %d\n", rc,
+           reply.size,
+           reply.size >= 4 ? *(int32_t *)reply.data : -99,
+           reply.size >= 8 ? *(int32_t *)(reply.data + 4) : -99);
+    /* dump printable ASCII runs (service names are UTF-16) */
+    for (size_t i = 0; i + 1 < reply.size; i++) {
+        if (reply.data[i] >= 32 && reply.data[i] < 127 &&
+            reply.data[i + 1] == 0) {
+            char name[128]; size_t n = 0;
+            while (i + 1 < reply.size && reply.data[i] >= 32 &&
+                   reply.data[i] < 127 && reply.data[i + 1] == 0 &&
+                   n < sizeof(name) - 1) {
+                name[n++] = reply.data[i];
+                i += 2;
+            }
+            name[n] = 0;
+            if (n > 2) printf("register: service: %s\n", name);
+        }
+    }
+    const char *names[] = { "power", "manager" };
+    for (int k = 0; k < 2; k++) {
+        struct parcel cin = { 0 }, creply = { 0 };
+        p_token(&cin, "android.os.IServiceManager");
+        p_string16(&cin, names[k]);
+        rc = transact(0, 2, &cin, &creply, 0);
+        printf("register: checkService %s rc=%d bytes=%zu "
+               "offsets=%zu ints=%d %d %d\n", names[k], rc,
+               creply.size, creply.noffsets,
+               creply.size >= 4 ? *(int32_t *)creply.data : -99,
+               creply.size >= 8 ? *(int32_t *)(creply.data + 4) : -99,
+               creply.size >= 12 ? *(int32_t *)(creply.data + 8) : -99);
+    }
+    kill(server, SIGKILL);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "register"))
+        return register_mode();
     /* SELinux context lie */
     char ctx[128] = "";
     int cfd = open("/proc/self/attr/current", O_RDONLY);
@@ -720,7 +802,7 @@ int main(void) {
     pid_t server = fork();
     if (server == 0) {
         close(ready[0]);
-        server_main(ready[1]);
+        server_main(ready[1], "test.echo");
         _exit(0);
     }
     close(ready[1]);

@@ -1828,6 +1828,62 @@ static enum path_class classify(const char *guest) {
  * domain every guest process claims for now; per-service domains
  * are a later consistency project. */
 #define FAKE_SELINUX_CONTEXT "u:r:su:s0"
+/* Per-exe SELinux domain lie: daemons check their own context
+ * (servicemanager getcon -> mThisProcessContext, used as caller
+ * context for its self addService("manager") and in access
+ * checks) and peers receive it as binder secctx. Claiming su
+ * for everything is both unrealistic and a plausible cause of
+ * service-visibility filtering. Map well-known guest daemons to
+ * their real AOSP domains; default su. */
+static const char *selinux_context_for_exe(const char *exe) {
+    const char *base = exe ? strrchr(exe, '/') : NULL;
+    base = base ? base + 1 : (exe ? exe : "");
+    static const struct { const char *exe, *ctx; } map[] = {
+        { "servicemanager", "u:r:servicemanager:s0" },
+        { "hwservicemanager", "u:r:hwservicemanager:s0" },
+        { "vndservicemanager", "u:r:vndservicemanager:s0" },
+        { "surfaceflinger", "u:r:surfaceflinger:s0" },
+        { "init", "u:r:init:s0" },
+        { "ueventd", "u:r:ueventd:s0" },
+        { "logd", "u:r:logd:s0" },
+        { "adbd", "u:r:adbd:s0" },
+        { "app_process64", "u:r:zygote:s0" },
+        { "app_process32", "u:r:zygote:s0" },
+        { "installd", "u:r:installd:s0" },
+        { "vold", "u:r:vold:s0" },
+        { "netd", "u:r:netd:s0" },
+        { "keystore2", "u:r:keystore:s0" },
+        { "audioserver", "u:r:audioserver:s0" },
+        { "cameraserver", "u:r:cameraserver:s0" },
+        { "mediaserver", "u:r:mediaserver:s0" },
+        { "drmserver", "u:r:drmserver:s0" },
+        { "tombstoned", "u:r:tombstoned:s0" },
+        { "healthd", "u:r:healthd:s0" },
+        { "lmkd", "u:r:lmkd:s0" },
+        { "statsd", "u:r:statsd:s0" },
+        { "incidentd", "u:r:incidentd:s0" },
+        { "gatekeeperd", "u:r:gatekeeperd:s0" },
+        { "credstore", "u:r:credstore:s0" },
+        { "apexd", "u:r:apexd:s0" },
+        { "odrefresh", "u:r:odrefresh:s0" },
+        { "wificond", "u:r:wificond:s0" },
+        { "sh", "u:r:su:s0" },
+        { "toybox", "u:r:su:s0" },
+        { "service", "u:r:su:s0" },
+    };
+    for (size_t i = 0; i < sizeof(map)/sizeof(map[0]); i++)
+        if (!strcmp(base, map[i].exe)) return map[i].ctx;
+    return FAKE_SELINUX_CONTEXT;
+}
+static void tracee_sync_shared(struct tracee *t);
+static const char *selinux_context_for_tgid(pid_t tgid) {
+    for (struct tracee *t = g_tracees; t; t = t->next)
+        if (t->tgid == tgid) {
+            tracee_sync_shared(t);
+            return selinux_context_for_exe(t->exe);
+        }
+    return FAKE_SELINUX_CONTEXT;
+}
 static int is_attr_current(const char *guest) {
     /* /proc/{self,thread-self,<pid>}/attr/{current,exec,fscreate,
      * keycreate,sockcreate,prev} */
@@ -1848,7 +1904,15 @@ static const char *fake_file_content(const char *guest, char *buf, size_t cap,
                                      struct tracee *t, size_t *len_out) {
     if (len_out) *len_out = 0;
     if (is_attr_current(guest)) {
-        snprintf(buf, cap, "%s", FAKE_SELINUX_CONTEXT);
+        /* /proc/<pid>/attr/current answers that process's domain;
+         * self/thread-self answers the caller's. */
+        const char *ctx = t ? selinux_context_for_exe(t->exe)
+                            : FAKE_SELINUX_CONTEXT;
+        if (guest[6] >= '0' && guest[6] <= '9')
+            ctx = selinux_context_for_tgid(atoi(guest + 6));
+        else if (t)
+            tracee_sync_shared(t), ctx = selinux_context_for_exe(t->exe);
+        snprintf(buf, cap, "%s", ctx);
         if (len_out) *len_out = strlen(buf);
         return buf;
     }
@@ -2248,6 +2312,7 @@ struct btxn {
     size_t offsets_size;
     int is_reply;
     int want_secctx;
+    char secctx[64]; /* sender SELinux context for SEC_CTX delivery */
     int pre_transformed; /* supervisor parcel: objects already in
                             receiver terms, do not translate */
     struct btxn *next;
@@ -2325,6 +2390,23 @@ static struct bservice *g_bservices;
 static struct bcallback *g_bcallbacks;
 static pid_t g_ctx_mgr[3]; /* 0 = supervisor (domain 0) / none */
 static int g_ctx_mgr_secctx[3];
+/* Context object identity from SET_CONTEXT_MGR[_EXT]: the kernel
+ * delivers handle-0 transactions with target.ptr/cookie set to
+ * these. Delivering 0/0 makes libbinder executeCommand skip
+ * onTransact entirely (cookie is the BBinder*): ping still gets
+ * an empty reply, but addService("manager")/listServices never
+ * run -- servicemanager claimed, answered, and its table stayed
+ * empty (Found 0) on device. */
+static uint64_t g_ctx_mgr_ptr[3];
+static uint64_t g_ctx_mgr_cookie[3];
+/* Context-manager node identity from SET_CONTEXT_MGR[_EXT].
+ * The kernel delivers handle-0 transactions with target.ptr /
+ * cookie set to these; libbinder executeCommand dispatches via
+ * (BBinder*)tr.cookie. Delivering 0/0 (previous behaviour) means
+ * onTransact is never called for ping/list/addService: replies
+ * come back empty/null and the service table looks empty. */
+static uint64_t g_ctx_mgr_ptr[3];
+static uint64_t g_ctx_mgr_cookie[3];
 static uint64_t g_next_node_id = 1;
 static uint64_t g_next_txn_id = 1;
 /* in-flight sync transactions, for BC_REPLY routing */
@@ -2731,8 +2813,11 @@ static size_t binder_build_txn_cmd(int nfd, struct bwaiter *w,
     if (need > cap) return 0;
     if (!txn->pre_transformed)
         binder_transform_parcel(nfd, w, to, txn);
+    const char *ctxstr = txn->secctx[0] ? txn->secctx
+                                        : FAKE_SELINUX_CONTEXT;
+    size_t ctxlen = strlen(ctxstr) + 1;
     size_t total = txn->data_size + txn->offsets_size +
-                   (secctx ? sizeof(FAKE_SELINUX_CONTEXT) : 0);
+                   (secctx ? ctxlen : 0);
     size_t aoff = barena_alloc(to, total ? total : 8);
     if (aoff == (size_t)-1) {
         fprintf(g_log, "  binder: arena exhausted for pid %d\n", to->tgid);
@@ -2749,7 +2834,7 @@ static size_t binder_build_txn_cmd(int nfd, struct bwaiter *w,
     if (secctx)
         child_write(to->tgid,
                     buf_addr + txn->data_size + txn->offsets_size,
-                    FAKE_SELINUX_CONTEXT, sizeof(FAKE_SELINUX_CONTEXT));
+                    ctxstr, ctxlen);
     uint32_t br = txn->is_reply ? BR_REPLY
                   : secctx      ? BR_TRANSACTION_SEC_CTX
                                 : BR_TRANSACTION;
@@ -2775,9 +2860,14 @@ static size_t binder_build_txn_cmd(int nfd, struct bwaiter *w,
         struct bthread *th = bthread_get(w->tid);
         if (th->depth < 16) th->stack[th->depth++] = txn->id;
     }
-    fprintf(g_log, "  binder: deliver %s code=%u %d -> %d (%zu bytes)\n",
+    fprintf(g_log, "  binder: deliver %s code=%u %d -> %d (%zu bytes "
+            "off=%zu target=%#llx/%#llx secctx=%s)\n",
             txn->is_reply ? "BR_REPLY" : "BR_TRANSACTION", txn->code,
-            txn->from_tgid, to->tgid, txn->data_size);
+            txn->from_tgid, to->tgid, txn->data_size,
+            txn->offsets_size,
+            (unsigned long long)txn->target_ptr,
+            (unsigned long long)txn->target_cookie,
+            secctx ? ctxstr : "-");
     return need;
 }
 
@@ -3219,6 +3309,8 @@ static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
         if (cap >= 4) memcpy(out, &br, 4);
         return cap >= 4 ? 4 : 0;
     }
+    snprintf(txn->secctx, sizeof(txn->secctx), "%s",
+             selinux_context_for_tgid(from->tgid));
     uint32_t handle = tr->target.handle;
     fprintf(g_log, "  binder: BC_TRANSACTION handle=%u code=%u flags=%x "
             "from %d/%d data=%zu off=%zu\n",
@@ -3245,8 +3337,8 @@ static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
             if (!to || !to->alive) goto dead;
             txn->to_tgid = mgr;
             txn->want_secctx = g_ctx_mgr_secctx[from->domain];
-            txn->target_ptr = 0; /* context object */
-            txn->target_cookie = 0;
+            txn->target_ptr = g_ctx_mgr_ptr[from->domain];
+            txn->target_cookie = g_ctx_mgr_cookie[from->domain];
             if (!(txn->flags & TF_ONE_WAY)) {
                 txn->next = g_inflight;
                 g_inflight = txn;
@@ -3374,6 +3466,12 @@ static size_t binder_route_reply(int nfd, struct bproc *from, pid_t from_tid,
     fprintf(g_log, "  binder: BC_REPLY buffer %#llx offsets_size=%zu\n",
             (unsigned long long)tr->data.ptr.buffer,
             reply->offsets_size);
+    if (reply->data_size && reply->data_size <= 64) {
+        fprintf(g_log, "  binder: BC_REPLY parcel:");
+        for (size_t i = 0; i < reply->data_size; i++)
+            fprintf(g_log, " %02x", reply->data[i]);
+        fprintf(g_log, "\n");
+    }
     struct bproc *to = bproc_get(reply->to_tgid, from->domain, 0);
     btxn_free(orig);
     if (to && to->alive) {
@@ -3416,6 +3514,9 @@ static void binder_proc_died(int nfd, pid_t tgid) {
             fprintf(g_log, "  binder: context manager %d (domain %d) "
                     "gone\n", tgid, d);
             g_ctx_mgr[d] = 0;
+            g_ctx_mgr_ptr[d] = 0;
+            g_ctx_mgr_cookie[d] = 0;
+            g_ctx_mgr_secctx[d] = 0;
         }
     for (struct bproc *p = g_bprocs; p; p = p->next) {
         if (p->tgid != tgid || !p->alive) continue;
@@ -3538,15 +3639,29 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
         } else {
             g_ctx_mgr[domain] = t->tgid;
             g_ctx_mgr_secctx[domain] = 0;
+            g_ctx_mgr_ptr[domain] = 0;
+            g_ctx_mgr_cookie[domain] = 0;
             if (cmd == BINDER_SET_CONTEXT_MGR_EXT && arg) {
                 struct flat_binder_object o;
                 if (child_read(req->pid, arg, &o, sizeof(o)) ==
-                        (ssize_t)sizeof(o))
+                        (ssize_t)sizeof(o)) {
                     g_ctx_mgr_secctx[domain] =
                         !!(o.flags & FLAT_BINDER_FLAG_TXN_SECURITY_CTX);
+                    g_ctx_mgr_ptr[domain] = o.u.binder;
+                    g_ctx_mgr_cookie[domain] = o.cookie;
+                }
+            } else if (arg) {
+                /* plain SET_CONTEXT_MGR: arg is the binder ptr */
+                g_ctx_mgr_ptr[domain] = arg;
+                g_ctx_mgr_cookie[domain] = arg;
             }
-            fprintf(g_log, "  binder: %d is context manager domain %d\n",
-                    t->tgid, domain);
+            fprintf(g_log, "  binder: %d is context manager domain %d "
+                    "ptr=%#llx cookie=%#llx secctx=%d ctx=%s\n",
+                    t->tgid, domain,
+                    (unsigned long long)g_ctx_mgr_ptr[domain],
+                    (unsigned long long)g_ctx_mgr_cookie[domain],
+                    g_ctx_mgr_secctx[domain],
+                    selinux_context_for_tgid(t->tgid));
             respond(nfd, req, 0, 0, 0);
         }
         return;

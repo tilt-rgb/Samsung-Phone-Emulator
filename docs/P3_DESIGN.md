@@ -412,3 +412,36 @@ tests. VM: BINDER_TEST PASSED. Expected on device: no BAD
 COMMAND, registry list Found 0 cleanly, then Found 1 services
 with manager: [android.os.IServiceManager] from the real
 servicemanager, Service manager: found, registry resumes.
+
+On-device after that (58f883a): BAD COMMAND gone everywhere,
+servicemanager claimed handle 0 and answered ping/checkService,
+but listServices still returned Found 0 and checkService
+"manager" returned a binder object with offsets_size=0 (null to
+libbinder). Root cause: SET_CONTEXT_MGR_EXT's flat object
+ptr/cookie were discarded and handle-0 transactions were
+delivered with target.ptr/cookie = 0/0. libbinder
+executeCommand uses cookie as the BBinder*; with 0 it skips
+onTransact (ping still gets an empty reply), so
+addService("manager") and listServices never ran in the real
+servicemanager. Fix: store ctx-mgr ptr/cookie at claim (plain
+SET_CONTEXT_MGR arg is the ptr) and deliver them as
+target.ptr/cookie. binder_test's claimer now asserts the
+delivered target ptr/cookie and prints the secctx string.
+
+Same round, per-exe SELinux context lies (P5 direction):
+/proc/{self,thread-self,<pid>}/attr/* answers by exe basename
+(servicemanager -> u:r:servicemanager:s0, hwservicemanager,
+surfaceflinger, init, zygote via app_process64, ...; default
+u:r:su:s0), and binder secctx delivery carries the sender's
+context instead of a constant. /sys/fs/selinux/access still
+grants everything; plat_service_contexts has
+manager -> u:object_r:service_manager_service:s0.
+binder_test gained a "register" mode (addService "power" --
+has a service_contexts entry -- from a child, list/check
+power+manager from the parent) run by p3-test while the real
+servicemanager is up, separating registration from visibility.
+VM: BINDER_TEST PASSED (ctx target.ptr nonzero, secctx
+u:r:su:s0 for binder_test), register mode against the
+supervisor registry lists power. Expected on device:
+Found 1+ services including manager, Service manager: found,
+register lists manager+power with checkService offsets=1.
