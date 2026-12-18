@@ -4754,6 +4754,13 @@ static void handle_openat(int nfd, struct seccomp_notif *req,
     int saved = errno;
     fprintf(g_log, "  openat(%s) -> %s : %s\n", guest_abs, host,
             fd < 0 ? strerror(saved) : "ok");
+    /* HAL-loading opens are decisive for mapper discovery and
+     * were invisible in the fix4 photo (buried in --log, DIAG
+     * tail filled with startup openat spam). Mirror to stderr. */
+    if (strstr(guest_abs, "vintf") || strstr(guest_abs, "/lib64/hw/") ||
+        strstr(guest_abs, "/lib/hw/"))
+        fprintf(stderr, "skernel: hal-open %s -> %s\n", guest_abs,
+                fd < 0 ? strerror(saved) : "ok");
     if (fd < 0) {
         respond(nfd, req, 0, -saved, 0);
         return;
@@ -6242,6 +6249,12 @@ static void props_init(void) {
             if (!prop_get("ro.boot.product.hardware.sku"))
                 prop_set("ro.boot.product.hardware.sku", plat, 1);
         }
+        /* Decisive on stderr (captured into P5A-DIAG): fix4 still
+         * aborted after requestBuffer with no passthrough lines,
+         * so show whether sku synthesis actually happened. */
+        fprintf(stderr, "skernel: sku vendor=%s hardware=%s\n",
+                prop_get("ro.boot.product.vendor.sku") ?: "(null)",
+                prop_get("ro.boot.product.hardware.sku") ?: "(null)");
     }
     /* libbinder's defaultServiceManager() blocks in
      * WaitForProperty("servicemanager.ready","true") logging

@@ -225,10 +225,14 @@ public class MainActivity extends Activity {
      */
     private void printDiagSummary(String captured, int rc, File logFile) {
         java.util.regex.Pattern pat = java.util.regex.Pattern.compile(
-                "libgui|mapper|fatal|signal|abort|exit="
-                        + "|sf: (dequeue|request|connect|query|virt|IGBP)"
-                        + "|guestlog|passthrough|dlopen|vintf|manifest",
+                "CKPT|LIBGUI|gralloc|skernel-mapper|fatal|signal|abort|exit="
+                        + "|sf: (dequeue|request|connect)"
+                        + "|guestlog|passthrough|dlopen|hal-open|sku |check exit",
                 java.util.regex.Pattern.CASE_INSENSITIVE);
+        // fix4 photo: DIAG tail was startup openat(mapper@*.so)
+        // spam; decisive lines (guestlog/passthrough/hal-open)
+        // were cut. openat lines only count for vintf/hw paths,
+        // which the supervisor now mirrors as hal-open anyway.
         java.util.ArrayList<String> hits = new java.util.ArrayList<String>();
         // Supervisor sf:/guestlog lines go to the --log file, not
         // stdout; merge both sources (stdout checkpoints first,
@@ -237,6 +241,7 @@ public class MainActivity extends Activity {
         java.util.HashSet<String> seen = new java.util.HashSet<String>();
         for (String line : captured.split("\n")) {
             if (line.contains("skernel: notify #")) continue;
+            if (line.contains("openat(")) continue;
             if (pat.matcher(line).find() && seen.add(line.trim())) {
                 hits.add(line.length() > 160
                         ? line.substring(0, 160) + "..." : line);
@@ -248,6 +253,7 @@ public class MainActivity extends Activity {
             for (String line : logText.split("\n")) {
                 String t = line.trim();
                 if (t.contains("skernel: notify #")) continue;
+                if (t.contains("openat(")) continue;
                 if (pat.matcher(t).find() && seen.add(t)) {
                     hits.add(t.length() > 160
                             ? t.substring(0, 160) + "..." : t);
