@@ -42,6 +42,7 @@ public class MainActivity extends Activity {
     private SurfaceView surface;
     private volatile boolean running = false;
     private volatile int lastFrameSeq = -1;
+    private volatile int lastNotifySpam = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -212,7 +213,34 @@ public class MainActivity extends Activity {
                         + lastFrameSeq + ")"
                    : "P5A-RESULT FAIL (see output above; log=" + log5
                         + " frameSeq=" + lastFrameSeq + ")");
+        printDiagSummary(s5, rc5);
         log("P4A hint: adb logcat -s P4A ; avc denials: adb logcat | grep -i avc");
+    }
+
+    /**
+     * P5a diagnostic summary: last ~25 relevant lines from the P5 run
+     * (libgui checkpoints, mapper entries, fatal/signal/exit) so one
+     * screenshot shows how far libgui_test got before a crash, with
+     * no adb logcat needed. Notify spam is counted, not shown.
+     */
+    private void printDiagSummary(String captured, int rc) {
+        java.util.regex.Pattern pat = java.util.regex.Pattern.compile(
+                "libgui|mapper|fatal|signal|abort|exit=",
+                java.util.regex.Pattern.CASE_INSENSITIVE);
+        java.util.ArrayList<String> hits = new java.util.ArrayList<String>();
+        for (String line : captured.split("\\n")) {
+            if (line.contains("skernel: notify #")) continue;
+            if (pat.matcher(line).find()) {
+                hits.add(line.length() > 160
+                        ? line.substring(0, 160) + "..." : line);
+            }
+        }
+        int from = Math.max(0, hits.size() - 25);
+        log("==== P5A-DIAG (skernel exit=" + rc + ", notify spam filtered="
+                + lastNotifySpam + ", showing last " + (hits.size() - from)
+                + "/" + hits.size() + " relevant lines) ====");
+        for (int i = from; i < hits.size(); i++) log("DIAG " + hits.get(i));
+        log("==== P5A-DIAG END (screenshot this block) ====");
     }
 
     /** Poll supervisor frame file (SKFR header + RGBA) and blit. */
@@ -309,10 +337,17 @@ public class MainActivity extends Activity {
         BufferedReader br = new BufferedReader(
                 new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
         String line;
+        int notifySpam = 0;
         while ((line = br.readLine()) != null) {
-            log(line);
             if (captured != null) captured.append(line).append('\n');
+            // Supervisor seccomp-notify spam: count, don't display
+            // (full output still captured above for pass checks/diag).
+            if (line.contains("skernel: notify #")) { notifySpam++; continue; }
+            log(line);
         }
+        lastNotifySpam = notifySpam;
+        if (notifySpam > 0)
+            log("P4A filtered " + notifySpam + " skernel notify lines");
         int rc = p.waitFor();
         watchdog.interrupt();
         return rc;

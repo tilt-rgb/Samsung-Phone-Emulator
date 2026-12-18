@@ -20,6 +20,17 @@ using namespace android;
 
 namespace {
 
+// Diagnostic checkpoints (P5a SIGSEGV hunt): stderr + fflush so the
+// last checkpoint before a crash survives. stdout to a pipe is fully
+// buffered, so plain printf checkpoints were lost on SIGSEGV.
+#define CKPT(...)                                       \
+    do {                                                \
+        fprintf(stderr, "libgui_test: CKPT " __VA_ARGS__); \
+        fputc('\n', stderr);                            \
+        fflush(stderr);                                 \
+        fflush(stdout);                                 \
+    } while (0)
+
 struct ANativeWindow_Buffer {
     int32_t width;
     int32_t height;
@@ -38,14 +49,20 @@ alignas(16) uint8_t g_surface[16384];  // fields seen at +8184 in libgui
 
 extern "C" {
 // libbinder: sp<IServiceManager> defaultServiceManager()
-void defaultServiceManager(sp<IBinder>* out)
+// Returns sp<> BY VALUE: sp is non-trivial, so AAPCS64 passes the
+// return-object address in x8 (sret). Declaring this as
+// void(sp<IBinder>* out) put &sm in x0 and left x8 garbage ->
+// libbinder wrote through x8 -> SIGSEGV (P5a on-device, exit 139).
+sp<IBinder> defaultServiceManager()
         asm("_ZN7android21defaultServiceManagerEv");
 // BpServiceManager::getService(string const&, sp<IBinder>*) -- the
 // concrete class behind defaultServiceManager() in A14 libbinder.
 int smGetService(void* self, const std::string& name, sp<IBinder>* out)
         asm("_ZN7android2os16BpServiceManager10getServiceERKNSt3__112basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEEPNS_2spINS_7IBinderEEE");
 // libgui: sp<IGraphicBufferProducer> IGraphicBufferProducer::asInterface(sp<IBinder> const&)
-void gbpAsInterface(sp<IBinder>* out, const sp<IBinder>& binder)
+// Same sret rule as defaultServiceManager: sp<> return goes via x8,
+// the binder argument is the first regular arg (x0).
+sp<IBinder> gbpAsInterface(const sp<IBinder>& binder)
         asm("_ZN7android22IGraphicBufferProducer11asInterfaceERKNS_2spINS_7IBinderEEE");
 // libgui: Surface(sp<IGraphicBufferProducer> const&, bool, sp<IBinder> const&)
 void surfaceCtor(void* self, const sp<IBinder>& producer, bool controlledByApp,
@@ -91,16 +108,23 @@ void drawFrame(ANativeWindow_Buffer& buf, int frame) {
 extern "C" int libgui_test_main(int argc, char** argv) {
     int frames = argc > 1 ? 90 : 90;
     (void)argv;
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
     printf("libgui_test: start pid=%d\n", getpid());
+    fflush(stdout);
 
-    sp<IBinder> sm;
-    defaultServiceManager(&sm);
+    CKPT("before defaultServiceManager");
+    sp<IBinder> sm = defaultServiceManager();
+    CKPT("after defaultServiceManager sm=%p", (void*)sm.get());
     if (!sm) { printf("LIBGUI-TEST FAIL no service manager\n"); return 1; }
     printf("libgui_test: service manager %p\n", (void*)sm.get());
 
     sp<IBinder> producerBinder;
+    CKPT("before getService(skernel.producer)");
     int rc = smGetService(sm.get(), std::string("skernel.producer"),
                           &producerBinder);
+    CKPT("after getService rc=%d binder=%p", rc,
+         (void*)producerBinder.get());
     printf("libgui_test: getService(skernel.producer) rc=%d binder=%p\n",
            rc, (void*)producerBinder.get());
     if (rc != 0 || !producerBinder) {
@@ -108,25 +132,37 @@ extern "C" int libgui_test_main(int argc, char** argv) {
         return 1;
     }
 
-    sp<IBinder> producer;
-    gbpAsInterface(&producer, producerBinder);
+    CKPT("before IGraphicBufferProducer::asInterface");
+    sp<IBinder> producer = gbpAsInterface(producerBinder);
+    CKPT("after asInterface producer=%p", (void*)producer.get());
     if (!producer) { printf("LIBGUI-TEST FAIL asInterface\n"); return 1; }
     printf("libgui_test: producer %p\n", (void*)producer.get());
 
     memset(g_surface, 0, sizeof(g_surface));
     sp<IBinder> noHandle;
+    CKPT("before Surface ctor");
     surfaceCtor(g_surface, producer, false, noHandle);
+    CKPT("after Surface ctor");
     printf("libgui_test: Surface constructed\n");
 
+    CKPT("before setBuffersFormat(1)");
     rc = surfaceSetBuffersFormat(g_surface, 1 /*RGBA_8888*/);
+    CKPT("after setBuffersFormat rc=%d", rc);
     printf("libgui_test: setBuffersFormat rc=%d\n", rc);
+    CKPT("before connect(CPU)");
     rc = surfaceConnect(g_surface, 1 /*NATIVE_WINDOW_API_CPU*/);
+    CKPT("after connect rc=%d", rc);
     printf("libgui_test: connect rc=%d\n", rc);
     if (rc != 0) { printf("LIBGUI-TEST FAIL connect\n"); return 1; }
 
     for (int i = 0; i < frames; i++) {
         ANativeWindow_Buffer buf{};
+        if (i == 0) CKPT("before first Surface::lock");
         rc = surfaceLock(g_surface, &buf, nullptr);
+        if (i == 0)
+            CKPT("after first lock rc=%d %dx%d stride=%d fmt=%d bits=%p",
+                 rc, buf.width, buf.height, buf.stride, buf.format,
+                 buf.bits);
         if (rc != 0 || !buf.bits) {
             printf("LIBGUI-TEST FAIL lock frame=%d rc=%d bits=%p\n", i, rc,
                    buf.bits);
@@ -136,7 +172,9 @@ extern "C" int libgui_test_main(int argc, char** argv) {
             printf("libgui_test: locked %dx%d stride=%d format=%d bits=%p\n",
                    buf.width, buf.height, buf.stride, buf.format, buf.bits);
         drawFrame(buf, i);
+        if (i == 0) CKPT("before first unlockAndPost");
         rc = surfaceUnlockAndPost(g_surface);
+        if (i == 0) CKPT("after first unlockAndPost rc=%d", rc);
         if (rc != 0) {
             printf("LIBGUI-TEST FAIL unlockAndPost frame=%d rc=%d\n", i, rc);
             return 1;
