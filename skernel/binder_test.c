@@ -783,6 +783,71 @@ static int register_mode(void) {
     return 0;
 }
 
+
+/* libselinux selinux_check_access() protocol probe, exactly as
+ * servicemanager drives it: discover class/perm indices under
+ * /sys/fs/selinux/class/, then write "scon tcon class perm" to
+ * /sys/fs/selinux/access and read back
+ * "allowed decided auditallow auditdeny seqno flags" (hex).
+ * Regression: class index files were tagged as query fds and
+ * read back EOF, so every check_access denied. */
+static int read_file_str(const char *path, char *buf, size_t cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n < 0) return -1;
+    buf[n] = 0;
+    return (int)n;
+}
+static int selinux_probe(void) {
+    char buf[256];
+    if (read_file_str("/sys/fs/selinux/enforce", buf, sizeof(buf)) <= 0 ||
+        buf[0] != '1') {
+        printf("FAIL: selinux enforce read: '%s'\n", buf);
+        return -1;
+    }
+    int cls = -1, perm_add = -1, perm_find = -1, perm_list = -1;
+    if (read_file_str("/sys/fs/selinux/class/service_manager/index",
+                      buf, sizeof(buf)) > 0)
+        cls = atoi(buf);
+    if (read_file_str("/sys/fs/selinux/class/service_manager/perms/add",
+                      buf, sizeof(buf)) > 0)
+        perm_add = atoi(buf);
+    if (read_file_str("/sys/fs/selinux/class/service_manager/perms/find",
+                      buf, sizeof(buf)) > 0)
+        perm_find = atoi(buf);
+    if (read_file_str("/sys/fs/selinux/class/service_manager/perms/list",
+                      buf, sizeof(buf)) > 0)
+        perm_list = atoi(buf);
+    printf("selinux probe: class=%d add=%d find=%d list=%d\n",
+           cls, perm_add, perm_find, perm_list);
+    if (cls <= 0 || perm_add <= 0 || perm_find <= 0 || perm_list <= 0)
+        return -1;
+    int fd = open("/sys/fs/selinux/access", O_RDWR);
+    if (fd < 0) { printf("FAIL: selinux access open\n"); return -1; }
+    char q[256];
+    int qn = snprintf(q, sizeof(q),
+                      "u:r:su:s0 u:object_r:power_service:s0 %d %d",
+                      cls, 1 << (perm_add - 1));
+    if (write(fd, q, qn) != qn) {
+        printf("FAIL: selinux access write\n"); close(fd); return -1;
+    }
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) { printf("FAIL: selinux access read\n"); return -1; }
+    buf[n] = 0;
+    unsigned allowed = 0, decided = 0;
+    if (sscanf(buf, "%x %x", &allowed, &decided) != 2 ||
+        !(allowed & (unsigned)(1 << (perm_add - 1)))) {
+        printf("FAIL: selinux access denied: '%s'\n", buf);
+        return -1;
+    }
+    printf("ok: selinux_check_access probe allowed=%x decided=%x\n",
+           allowed, decided);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "register"))
         return register_mode();
@@ -796,6 +861,7 @@ int main(int argc, char **argv) {
     }
     CHECK(strcmp(ctx, "u:r:su:s0") == 0,
           "selinux context lie: %s", ctx);
+    CHECK(selinux_probe() == 0, "selinux access probe");
 
     int ready[2];
     if (pipe(ready) < 0) return 1;

@@ -445,3 +445,27 @@ u:r:su:s0 for binder_test), register mode against the
 supervisor registry lists power. Expected on device:
 Found 1+ services including manager, Service manager: found,
 register lists manager+power with checkService offsets=1.
+
+Device retest (6e550a6): onTransact now executes in the real
+servicemanager, but listServices replied "SELinux denied."
+(ints=-1 15) and checkService power/manager returned an
+exception parcel (offsets=0). Root cause was not the access
+response format ("ffffffff ffffffff 0 0 1 0" is correct
+allowed/decided/auditallow/auditdeny/seqno/flags hex): every
+fake file under /sys/fs/selinux/ was tagged FDK_SELINUX_CONTEXT,
+so reads of enforce, status and class/<cls>/index +
+class/<cls>/perms/<perm> were intercepted and answered from the
+empty query-response buffer -> EOF. libselinux
+string_to_security_class/av_perm discovery therefore failed and
+selinux_check_access denied everything before ever writing to
+access. Fix: only the write-then-read query files
+(access/context/create/relabel/user) get special fds; all other
+selinux fake files are plain memfds with readable content.
+Logging: selinux fake-file opens (kind+len), access query +
+response, access/context reads. binder_test gained a
+selinux_check_access protocol probe (enforce, service_manager
+class index, add/find/list perm indices, access write/read
+asserting the allowed bit). VM: probe class=1 add/find/list=1,
+allowed=decided=ffffffff, BINDER_TEST PASSED. Expected on
+device: Found 1+ services including manager, register lists
+manager+power, checkService offsets=1, no "SELinux denied."

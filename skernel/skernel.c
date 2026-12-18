@@ -4086,12 +4086,30 @@ static void handle_openat(int nfd, struct seccomp_notif *req,
         if (strstr(guest_abs, "cmdline") && strstr(guest_abs, "self"))
             len += 1; /* include NUL terminator */
         int kind = FDK_NORMAL;
+        /* Only the write-then-read query files get special fds.
+         * Everything else under /sys/fs/selinux/ (enforce, status,
+         * class/<cls>/index, class/<cls>/perms/<perm>, policyvers)
+         * is a plain fake file whose memfd content must be readable
+         * as-is. Tagging those FDK_SELINUX_CONTEXT made the read
+         * interceptor answer from the (empty) query response buffer
+         * -> EOF, so libselinux class/perm discovery
+         * (string_to_security_class/av_perm) failed and
+         * selinux_check_access denied everything: real
+         * servicemanager replied "SELinux denied." to listServices
+         * and checkService returned an exception parcel. */
         if (!strcmp(guest_abs, "/sys/fs/selinux/access"))
             kind = FDK_SELINUX_ACCESS;
-        else if (!strncmp(guest_abs, "/sys/fs/selinux/", 16))
+        else if (!strcmp(guest_abs, "/sys/fs/selinux/context") ||
+                 !strcmp(guest_abs, "/sys/fs/selinux/create") ||
+                 !strcmp(guest_abs, "/sys/fs/selinux/relabel") ||
+                 !strcmp(guest_abs, "/sys/fs/selinux/user"))
             kind = FDK_SELINUX_CONTEXT;
         int fd = memfd_with_content("skernel-proc", content, len);
-        fprintf(g_log, "  openat(%s) -> fake file\n", guest_abs);
+        if (!strncmp(guest_abs, "/sys/fs/selinux/", 16))
+            fprintf(g_log, "  openat(%s) -> selinux fake kind=%d "
+                    "len=%zu\n", guest_abs, kind, len);
+        else
+            fprintf(g_log, "  openat(%s) -> fake file\n", guest_abs);
         if (fd < 0) respond(nfd, req, 0, fd, 0);
         else addfd_respond_kind(nfd, req, t, fd, flags,
                                 kind == FDK_NORMAL ? NULL : guest_abs,
@@ -5058,6 +5076,10 @@ static int supervise(int nfd, pid_t initial) {
                         respond(nfd, &req, 0, -EFAULT, 0);
                     else {
                         resp[0] = 0; /* one-shot, then EOF */
+                        fprintf(g_log, "  selinux %s read -> %zu bytes\n",
+                                kind == FDK_SELINUX_ACCESS ? "access"
+                                                           : "context",
+                                n);
                         respond(nfd, &req, n, 0, 0);
                     }
                 }
