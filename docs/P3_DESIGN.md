@@ -322,3 +322,22 @@ in the abstract namespace as
 "\0skernel-<supervisor-pid>-<guest-abs-path>", listeners log
 startup success/failure loudly. proc_tgid failures are also
 logged instead of silently treating threads as processes.
+
+Next on-device run: BINDER_TEST PASSED fully (ctx claimer
+threadpool, registry resume, setprop, guestlog), but the external
+guest `setprop` binary then hung in `recvfrom(MSG_WAITALL)`
+waiting for the property_service ack. Root cause: the v2 wire
+format was wrong on BOTH sides of our own test. Real bionic
+(`SocketWriter::WriteString`, verified by disassembling guest
+libc, writev of 5 iovecs on device) sends
+`{cmd, name_len, name, value_len, value}` with lens excluding the
+NUL; the supervisor parser and the raw test client both used
+invented `{cmd, name_len, value_len, name, value}` with NUL-
+inclusive lens, so they agreed with each other while the parser
+read the first 4 name bytes ("skin") as a huge value_len and
+waited forever for bytes that never come. Parser and test client
+now use the real format (test does two sequential connections,
+writev + MSG_WAITALL like bionic); every property_service
+accept/msg/ack is logged. p3-test steps are timeout-wrapped
+(toybox `timeout` symlink added to bundle) so one hang cannot
+block the servicemanager part.

@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -807,8 +808,10 @@ int main(void) {
     }
     CHECK(rc == 0 && count == 0,
           "registry resumes after claimer death count=%d", count);
-    /* property_service v2 setprop (supervisor fake init socket) */
-    {
+    /* property_service v2 setprop (supervisor fake init socket);
+     * two sequential connections, like binder_test then the
+     * external setprop binary on device */
+    for (int attempt = 0; attempt < 2; attempt++) {
         int ps = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         struct sockaddr_un un = { .sun_family = AF_UNIX };
         strcpy(un.sun_path, "/dev/socket/property_service");
@@ -816,19 +819,24 @@ int main(void) {
                                     sizeof(un)) : -1;
         int32_t result = -99;
         if (prc == 0) {
-            unsigned char msg[256];
             uint32_t cmd = 0x00020001U; /* PROP_MSG_SETPROP2 */
             const char *nm = "skernel.test";
-            const char *vl = "hello-vm";
-            uint32_t nl = strlen(nm) + 1, vl2 = strlen(vl) + 1;
-            size_t off = 0;
-            memcpy(msg + off, &cmd, 4); off += 4;
-            memcpy(msg + off, &nl, 4); off += 4;
-            memcpy(msg + off, &vl2, 4); off += 4;
-            memcpy(msg + off, nm, nl); off += nl;
-            memcpy(msg + off, vl, vl2); off += vl2;
-            if (write(ps, msg, off) == (ssize_t)off)
-                if (read(ps, &result, 4) != 4) result = -98;
+            const char *vl = attempt ? "hello-device" : "hello-vm";
+            /* Real bionic wire format (SocketWriter::WriteString):
+             * {cmd, name_len, name, value_len, value}, lens exclude
+             * NUL, sent as writev of 5 iovecs. An earlier version
+             * of this test invented {cmd,nl,vl,name,value} matching
+             * an equally wrong supervisor parser, so both passed
+             * while real setprop hung waiting for the ack. */
+            uint32_t nl = strlen(nm), vl2 = strlen(vl);
+            struct iovec iov[5] = {
+                { &cmd, 4 }, { &nl, 4 }, { (void *)nm, nl },
+                { &vl2, 4 }, { (void *)vl, vl2 },
+            };
+            if (writev(ps, iov, 5) ==
+                (ssize_t)(12 + nl + vl2))
+                if (recv(ps, &result, 4, MSG_WAITALL) != 4)
+                    result = -98;
         }
         CHECK(prc == 0 && result == 0,
               "property_service setprop skernel.test result=%d", result);

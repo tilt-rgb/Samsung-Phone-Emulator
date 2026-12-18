@@ -4232,8 +4232,14 @@ static void logdw_sink_drain(void) {
  * servicemanager.ready itself, daemons set init.svc.* etc.
  * Protocol: v1 PROP_MSG_SETPROP=1 {u32 cmd; char name[32];
  * char value[92]} no reply; v2 PROP_MSG_SETPROP2=0x00020001
- * {u32 cmd; u32 name_len; u32 value_len; name; value} (lens
- * include NUL), reply s32 result. We advertise version 2 in props. */
+ * {u32 cmd; u32 name_len; name; u32 value_len; value} -- lens
+ * EXCLUDE the NUL and each len precedes its string (bionic
+ * SocketWriter::WriteString, verified by disassembling guest
+ * libc; writev of 5 iovecs on device). Reply s32 result. We
+ * advertise version 2 in props. NOTE: an earlier parser assumed
+ * {cmd, name_len, value_len, name, value}; it read the first 4
+ * name bytes as value_len and waited forever for bytes that
+ * never come (external setprop hang, recvfrom MSG_WAITALL). */
 static int g_prop_listen = -1;
 static void prop_service_setup(void) {
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -4267,25 +4273,30 @@ static void prop_client_process(struct prop_client *cl) {
     if (used < 4) return;
     uint32_t cmd;
     memcpy(&cmd, buf, 4);
+    fprintf(g_log, "  property_service: msg cmd=%#x bytes=%zu\n",
+            cmd, used);
     char name[256] = "", value[512] = "";
     int is_v2 = cmd == 0x00020001U;
     if (cmd == 1 && used >= 4 + 32) {
         snprintf(name, sizeof(name), "%.31s", buf + 4);
         if (used > 4 + 32)
             snprintf(value, sizeof(value), "%.91s", buf + 36);
-    } else if (is_v2 && used >= 12) {
+    } else if (is_v2 && used >= 8) {
+        /* {cmd, name_len, name, value_len, value}, no NULs */
         uint32_t nl, vl;
         memcpy(&nl, buf + 4, 4);
-        memcpy(&vl, buf + 8, 4);
         if (nl > 255) nl = 255;
-        if (vl > 511) vl = 511;
-        if (12 + nl <= used) {
-            memcpy(name, buf + 12, nl);
+        if (8 + nl <= used) {
+            memcpy(name, buf + 8, nl);
             name[nl] = 0;
         }
-        if (12 + nl + vl <= used) {
-            memcpy(value, buf + 12 + nl, vl);
-            value[vl] = 0;
+        if (8 + nl + 4 <= used) {
+            memcpy(&vl, buf + 8 + nl, 4);
+            if (vl > 511) vl = 511;
+            if (12 + nl + vl <= used) {
+                memcpy(value, buf + 12 + nl, vl);
+                value[vl] = 0;
+            }
         }
     }
     if (name[0]) {
@@ -4300,7 +4311,10 @@ static void prop_client_process(struct prop_client *cl) {
     if (is_v2) {
         int32_t result = 0;
         ssize_t w = write(cl->fd, &result, 4);
-        (void)w;
+        fprintf(g_log, "  property_service: ack result=0 "
+                "write=%zd%s\n", w,
+                w == 4 ? "" : strerror(errno));
+        fflush(g_log);
     }
 }
 static int prop_client_complete(struct prop_client *cl) {
@@ -4309,10 +4323,14 @@ static int prop_client_complete(struct prop_client *cl) {
     memcpy(&cmd, cl->buf, 4);
     if (cmd == 1) return cl->used >= 4 + 32 + 92;
     if (cmd == 0x00020001U) {
-        if (cl->used < 12) return 0;
+        /* {cmd, name_len, name, value_len, value}, no NULs */
+        if (cl->used < 8) return 0;
         uint32_t nl, vl;
         memcpy(&nl, cl->buf + 4, 4);
-        memcpy(&vl, cl->buf + 8, 4);
+        if (nl > 255) return 1; /* invalid: process/log, close */
+        if (cl->used < 8 + nl + 4) return 0;
+        memcpy(&vl, cl->buf + 8 + nl, 4);
+        if (vl > 511) return 1;
         return cl->used >= 12 + nl + vl;
     }
     return 1; /* unknown cmd: process/log and close */
@@ -4323,6 +4341,8 @@ static void prop_service_poll(void) {
         int c = accept4(g_prop_listen, NULL, NULL,
                         SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (c < 0) break;
+        fprintf(g_log, "  property_service: accept fd=%d\n", c);
+        fflush(g_log);
         int placed = 0;
         for (int i = 0; i < 16; i++)
             if (!g_prop_clients[i].fd) {
