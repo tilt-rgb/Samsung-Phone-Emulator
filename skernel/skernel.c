@@ -3601,12 +3601,23 @@ static void binder_registry_txn(int nfd, struct bproc *from,
  *    guest gralloc mapper importBuffer, which cannot work in the
  *    sandbox yet -- the raw client parses GB01 itself and mmaps
  *    the memfd. Fake-gralloc mapper substitution is the next step.
- *  - QueueBufferOutput flattenable payload: u32 width, height,
- *    transformHint, numPendingBuffers, u64 nextFrameNumber,
- *    bool bufferReplaced, u32 maxBufferCount, i32 result,
- *    FrameEventHistoryDelta (empty: i32 0 count... we write the
- *    minFlattenedSize fields + 4 zero words; raw client parses
- *    the documented prefix only).
+ *  - QueueBufferOutput flattenable payload (61B empty, verified
+ *    against guest libgui QueueBufferOutput::getFlattenedSize/
+ *    flatten/unflatten + FrameEventHistoryDelta, P5a fix10):
+ *    u32 width, height, transformHint, numPendingBuffers,
+ *    u64 nextFrameNumber, u8 bufferReplaced (bool is ONE byte in
+ *    flattenables, not padded i32), u32 maxBufferCount,
+ *    FrameEventHistoryDelta (empty = 28B: compositorTiming
+ *    3xi64 + u32 count=0), i32 result. Parcel pads payload to 4
+ *    before the trailing status i32. The old 40B shape (bool as
+ *    i32, delta as one zero word) left 11B for the delta
+ *    unflatten, which requires >=28 -> NO_MEMORY -12 from
+ *    Surface::unlockAndPost after frame #1 composed.
+ *    QueueBufferInput request payload: i64 timestamp, 2xi32,
+ *    crop Rect 4xi32, i32 scalingMode, u32 transform, u32
+ *    stickyTransform, u8 async, Fence flattenable, Region
+ *    surfaceDamage, HdrMetadata, i32 api (fixed part 49B +
+ *    fence/region/hdr; 61B when all empty/no-fd).
  * Buffers: memfd RGBA8888, stride=w. On queueBuffer the
  * supervisor composites (single layer: copy) into --frame-file
  * as: u32 magic 'SKFR', u32 w, u32 h, u32 stride_px, u32 seq,
@@ -3709,18 +3720,27 @@ static void virt_write_frame(struct vsurf *v, struct vsurf_slot *slot) {
 
 static void parcel_wr_queue_output(struct parcel_wr *w, struct vsurf *v,
                                    uint32_t pending) {
-    /* Flattenable: i32 len, i32 fdCount, payload. */
-    parcel_wr_i32(w, 40);
-    parcel_wr_i32(w, 0);
+    /* QueueBufferOutput flattenable, exact guest libgui shape
+     * (fix10): len=61, fdCount=0, then u32 width/height/
+     * transformHint/numPendingBuffers, u64 nextFrameNumber,
+     * u8 bufferReplaced, u32 maxBufferCount, empty
+     * FrameEventHistoryDelta (28B zero), i32 result. Parcel
+     * write(Flattenable) pads the payload to a 4-byte boundary
+     * before the caller's trailing status i32. */
+    static const unsigned char delta[28] = { 0 };
+    unsigned char replaced = 0;
+    parcel_wr_i32(w, 61);
+    parcel_wr_i32(w, 0); /* fdCount */
     parcel_wr_i32(w, (int32_t)v->w);
     parcel_wr_i32(w, (int32_t)v->h);
     parcel_wr_i32(w, 0); /* transformHint */
     parcel_wr_i32(w, (int32_t)pending);
     parcel_wr_i64(w, (int64_t)(v->frames + 1)); /* nextFrameNumber */
-    parcel_wr_i32(w, 0); /* bufferReplaced (bool, padded) */
+    parcel_wr_bytes(w, &replaced, 1); /* bufferReplaced: 1 byte */
     parcel_wr_i32(w, 4); /* maxBufferCount */
+    parcel_wr_bytes(w, delta, sizeof(delta)); /* frameTimestamps */
     parcel_wr_i32(w, 0); /* result */
-    parcel_wr_i32(w, 0); /* frameTimestamps: empty delta */
+    while (w->size % 4) parcel_wr_bytes(w, &replaced, 1); /* pad */
 }
 
 /* Answer a transaction to a supervisor virtual node. Builds the
@@ -3927,6 +3947,20 @@ static void binder_virt_txn(struct bproc *from, struct bnode *node,
         }
         case 6: { /* queueBuffer(slot, QueueBufferInput) */
             int32_t slot = parcel_rd_i32(&r);
+            /* QueueBufferInput flattenable header + prefix (fix10
+             * log): i32 len, i32 fdCount, i64 timestamp, ...,
+             * i32 api is the last i32 of the payload. */
+            size_t in_pos = r.pos;
+            int32_t in_len = parcel_rd_i32(&r);
+            int32_t in_fds = parcel_rd_i32(&r);
+            int64_t in_ts = parcel_rd_i64(&r);
+            int32_t in_api = -1;
+            if (in_len >= 4 && in_pos + 8 + (size_t)in_len <= r.size)
+                memcpy(&in_api,
+                       r.data + in_pos + 8 + (size_t)in_len - 4, 4);
+            fprintf(g_log, "  sf: queueBuffer req slot=%d "
+                    "inputLen=%d inputFds=%d ts=%lld api=%d\n",
+                    slot, in_len, in_fds, (long long)in_ts, in_api);
             if (slot >= 0 && slot < 4 && v->slots[slot].memfd >= 0) {
                 v->slots[slot].state = 2;
                 v->frames++;
@@ -3937,6 +3971,9 @@ static void binder_virt_txn(struct bproc *from, struct bnode *node,
             }
             parcel_wr_queue_output(&w, v, 0);
             parcel_wr_i32(&w, 0); /* status */
+            fprintf(g_log, "  sf: queueBuffer reply slot=%d "
+                    "outputLen=61 status=0 frames=%llu\n",
+                    slot, (unsigned long long)v->frames);
             break;
         }
         case 7: /* cancelBuffer(slot, fence) */

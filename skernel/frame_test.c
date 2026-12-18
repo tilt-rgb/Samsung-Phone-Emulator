@@ -111,6 +111,19 @@ int main(int argc, char **argv) {
     p_i32(&in, 1);
     rc = transact(gbp, 9, &in, &reply, 0);
     if (rc != 0) { printf("FRAME-TEST FAIL connect rc=%d\n", rc); return 1; }
+    /* connect reply is QueueBufferOutput flattenable + status,
+     * same exact 61B shape as queueBuffer (fix10). */
+    r = (struct reader){ reply.data, reply.size, 0 };
+    if (r_i32(&r) != 61 || r_i32(&r) != 0) {
+        printf("FRAME-TEST FAIL connect reply shape\n");
+        return 1;
+    }
+    r.pos += 61;
+    while (r.pos % 4) r.pos++;
+    if (r_i32(&r) != 0) {
+        printf("FRAME-TEST FAIL connect status\n");
+        return 1;
+    }
     printf("frame_test: producer connected\n");
 
     /* query WIDTH=0/HEIGHT=1 (system/window.h), code 8 */
@@ -218,19 +231,59 @@ int main(int argc, char **argv) {
             px[x] = 0xffffffffU;
             px[(size_t)(height - 1) * width + x] = 0xffffffffU;
         }
-        /* queueBuffer(slot, QueueBufferInput flattenable), code 6.
-         * Input payload prefix: i64 timestamp, crop rect(4xi32),
-         * i32 scalingMode, u32 transform, u32 stickyTransform,
-         * i32 async, fence flattenable (len/fdCount), ... we send
-         * a zeroed 96-byte payload; supervisor reads slot only. */
+        /* queueBuffer(slot, QueueBufferInput flattenable), code 6
+         * -- exact BpGraphicBufferProducer shape (P5a fix10).
+         * Input payload 61B: i64 timestamp, 2xi32, crop Rect
+         * 4xi32, i32 scalingMode, u32 transform, u32
+         * stickyTransform, u8 async, Fence flattenable (4B:
+         * hasFd=0), empty Region (4B count=0), empty HdrMetadata
+         * (4B type=0), i32 api=1 (CPU). Parcel pads payload to 4.
+         * Reply: QueueBufferOutput flattenable (61B: u32 w/h/
+         * transformHint/numPending, u64 nextFrameNumber, u8
+         * bufferReplaced, u32 maxBufferCount, empty
+         * FrameEventHistoryDelta 28B, i32 result), pad to 4,
+         * i32 status. The old 40B output made guest libgui
+         * unlockAndPost return NO_MEMORY -12. */
         memset(&in, 0, sizeof(in));
         p_token(&in, "android.gui.IGraphicBufferProducer");
         p_i32(&in, slot);
-        p_i32(&in, 96); /* flattened len */
+        p_i32(&in, 61); /* QueueBufferInput flattened len */
         p_i32(&in, 0);  /* fd count */
-        for (int i = 0; i < 24; i++) p_i32(&in, 0);
+        {
+            unsigned char payload[61] = { 0 };
+            int32_t api = 1;
+            memcpy(payload + 57, &api, 4);
+            memcpy(in.data + in.size, payload, sizeof(payload));
+            in.size += sizeof(payload);
+            while (in.size % 4) in.data[in.size++] = 0;
+        }
         rc = transact(gbp, 6, &in, &reply, 0);
         if (rc != 0) { printf("FRAME-TEST FAIL queue rc=%d\n", rc); return 1; }
+        r = (struct reader){ reply.data, reply.size, 0 };
+        int32_t out_len = r_i32(&r);
+        int32_t out_fds = r_i32(&r);
+        int32_t out_w = r_i32(&r);
+        int32_t out_h = r_i32(&r);
+        (void)r_i32(&r); /* transformHint */
+        (void)r_i32(&r); /* numPendingBuffers */
+        (void)r_i32(&r); (void)r_i32(&r); /* nextFrameNumber u64 */
+        unsigned char out_replaced = r.pos < r.size ?
+            r.data[r.pos] : 0xff;
+        r.pos += 1;      /* bufferReplaced: ONE byte */
+        int32_t out_max = r_i32(&r);
+        r.pos += 28;     /* empty FrameEventHistoryDelta */
+        int32_t out_result = r_i32(&r);
+        while (r.pos % 4) r.pos++; /* parcel payload padding */
+        int32_t qstatus = r_i32(&r);
+        if (out_len != 61 || out_fds != 0 || out_w != width ||
+            out_h != height || out_replaced != 0 || out_max != 4 ||
+            out_result != 0 || qstatus != 0) {
+            printf("FRAME-TEST FAIL queue reply len=%d fds=%d "
+                   "%dx%d replaced=%u max=%d result=%d status=%d\n",
+                   out_len, out_fds, out_w, out_h, out_replaced,
+                   out_max, out_result, qstatus);
+            return 1;
+        }
         if (frame == 0 || frame == frames - 1)
             printf("frame_test: queued frame %d slot=%d\n", frame, slot);
         if (frame + 1 < frames) usleep(16000);
