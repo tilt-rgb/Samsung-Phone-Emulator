@@ -59,6 +59,33 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+/* musl < 1.2.5 headers lack statx; define the kernel struct + wrapper.
+ * Needed for the musl build: glibc static-pie startup calls
+ * set_robust_list/rseq, which Android's untrusted_app seccomp filter
+ * traps with SIGSYS before main (P4a exit=159). musl startup only
+ * calls set_tid_address. */
+#ifndef __NR_fchmodat2
+#define __NR_fchmodat2 452
+#endif
+#ifndef STATX_BASIC_STATS
+#define STATX_BASIC_STATS 0x000007ffU
+struct statx_timestamp { int64_t tv_sec; uint32_t tv_nsec; int32_t __reserved; };
+struct statx {
+    uint32_t stx_mask; uint32_t stx_blksize; uint64_t stx_attributes;
+    uint32_t stx_nlink; uint32_t stx_uid; uint32_t stx_gid;
+    uint16_t stx_mode; uint16_t __spare0[1]; uint64_t stx_ino;
+    uint64_t stx_size; uint64_t stx_blocks; uint64_t stx_attributes_mask;
+    struct statx_timestamp stx_atime, stx_btime, stx_ctime, stx_mtime;
+    uint32_t stx_rdev_major, stx_rdev_minor, stx_dev_major, stx_dev_minor;
+    uint64_t stx_mnt_id; uint32_t stx_dio_mem_align, stx_dio_offset_align;
+    uint64_t __spare3[12];
+};
+static int statx(int dirfd, const char *path, int flags, unsigned mask,
+                 struct statx *buf) {
+    return (int)syscall(__NR_statx, dirfd, path, flags, mask, buf);
+}
+#endif
+
 #ifndef SECCOMP_FILTER_FLAG_NEW_LISTENER
 #define SECCOMP_FILTER_FLAG_NEW_LISTENER (1UL << 3)
 #endif

@@ -29,3 +29,13 @@ clean:
 	rm -f skernel skernel-aarch64 binder_test binder_test-aarch64
 
 .PHONY: all clean
+
+# musl build for app domain (P4a): glibc static-pie startup calls
+# set_robust_list/rseq, trapped SIGSYS by Android app seccomp filter.
+# Needs musl sysroot + gcc lib dir from aarch64-linux-musl-cross:
+#   make skernel-musl MUSL_SYSROOT=.../aarch64-linux-musl \
+#        MUSL_GCCLIB=.../lib/gcc/aarch64-linux-musl/11.2.1
+skernel-musl: skernel.c
+	clang --target=aarch64-linux-musl --sysroot=$(MUSL_SYSROOT) \
+	    -B$(MUSL_GCCLIB) -L$(MUSL_GCCLIB) -fuse-ld=lld \
+	    $(CFLAGS) -static-pie -o $@ $<

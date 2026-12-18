@@ -13,8 +13,8 @@ export PATH="$JAVA_HOME/bin:$BUILD_TOOLS:$PATH"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-echo "== probe (aarch64 static-pie, exec'd from nativeLibraryDir as libprobe.so)"
-aarch64-linux-gnu-gcc -O2 -static-pie -o "$WORK/libprobe.so" probe.c
+echo "== probe (aarch64 nostdlib static-pie: glibc startup dies SIGSYS in app domain)"
+aarch64-linux-gnu-gcc -O2 -nostdlib -fno-builtin -static-pie -fno-stack-protector -o "$WORK/libprobe.so" probe.c
 aarch64-linux-gnu-strip "$WORK/libprobe.so" || true
 
 echo "== javac + d8"

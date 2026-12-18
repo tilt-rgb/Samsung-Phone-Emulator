@@ -115,8 +115,20 @@ public class MainActivity extends Activity {
         File probe = new File(ai.nativeLibraryDir, "libprobe.so");
         log("P4A-STEP probe exec " + probe.getAbsolutePath()
                 + " exists=" + probe.exists() + " canExecute=" + probe.canExecute());
-        int probeRc = runProcess(new String[]{probe.getAbsolutePath()}, files, 30);
-        log("P4A probe exit=" + probeRc);
+        // One syscall per process: a SIGSYS kill (exit 159) or the
+        // probe's own SIGSYS handler (exit 42 + trapped syscall nr)
+        // isolates exactly which mechanism untrusted_app denies.
+        String[] tests = {"hello", "set_robust_list", "rseq", "membarrier",
+                "memfd_create", "memfd_exec", "anon_exec", "clone", "clone3",
+                "pidfd_open", "pidfd_getfd", "process_vm_readv",
+                "process_vm_writev", "prctl_no_new_privs", "seccomp_notify",
+                "execve_self"};
+        for (String t : tests) {
+            int rc = runProcess(new String[]{probe.getAbsolutePath(), t,
+                    probe.getAbsolutePath()}, files, 15);
+            log("P4A probe test=" + t + " exit=" + rc
+                    + (rc == 159 ? " (SIGSYS kill)" : rc == 42 ? " (SIGSYS trapped, see above)" : ""));
+        }
 
         File skernel = new File(ai.nativeLibraryDir, "libskernel.so");
         File logFile = new File(files, "p4a.log");

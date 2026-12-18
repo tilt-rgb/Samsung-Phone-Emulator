@@ -39,3 +39,13 @@ adb logcat | grep -i avc
 
 The test auto-runs on launch; the button re-runs it. Watchdog kills
 skernel after 120 s (its own `--timeout 60` should fire first).
+
+## v2 (2026-12-18): exit=159 SIGSYS fix
+v1 probe+skernel (glibc static-pie) died instantly in untrusted_app
+with exit 159 and no output: glibc startup calls set_robust_list(99)
+and rseq(293) before main, both trapped by Android's app seccomp
+filter. v2: probe is nostdlib raw syscalls, one named test per
+process (hello, set_robust_list, rseq, memfd_exec, pidfd_getfd,
+process_vm_*, seccomp_notify, ...) with a SIGSYS handler reporting
+si_syscall (exit 42); skernel is built with musl (startup only calls
+set_tid_address). See skernel/Makefile skernel-musl target.
