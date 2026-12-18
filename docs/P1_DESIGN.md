@@ -3,6 +3,24 @@
 Status 2026-12-18: prototype built and partially validated in the VM;
 on-device run on the Edge 70 is the remaining P1 gate.
 
+Update 2026-12-18 (v2 diagnostic build): first on-device run produced no
+output and hung, log showing exactly one trapped close(5). Root cause
+found by disassembly: in jump_to() gcc allocated the guest entry address
+to x0, and the inline asm then did "mov x0, xzr" before "br x0" --
+branching to address 0, so the guest died with SIGSEGV before its first
+syscall, and the supervisor hung forever in SECCOMP_IOCTL_NOTIF_RECV
+without noticing the child's death. Fixes: sp/entry pinned to x24/x25
+(r12/r13 on x86_64); supervisor now poll()s the notify fd with a
+waitpid check each slice and reports exit code vs killing signal;
+--timeout watchdog (default 10 s) dumps /proc/<pid>/{status,wchan,stack,
+syscall}, last syscall and notify count, then kills the guest; line-
+buffered log; stderr progress markers; child closes the listener fd;
+AT_SYSINFO_EHDR passed through; --no-seccomp diagnostic mode (loader
+only, used to validate the aarch64 loader+linker under qemu-user:
+guest toybox/sh print hello-from-guest). Note: no stdio between
+install_filter() and send_fd() -- write() traps to a supervisor that
+has no listener yet and deadlocks.
+
 Guest: SM-S911B (Galaxy S23, `dm1q`), Android 14 / One UI 6.1.1,
 fingerprint `samsung/dm1qxxx/qssi:14/UP1A.231005.007/S911BXXS8CYBD`.
 Host: Motorola Edge 70, Snapdragon 7 Gen 4, 8 GB, Android 16, stock,

@@ -33,6 +33,9 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/ioctl.h>
+#include <poll.h>
+#include <signal.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -60,6 +63,10 @@
 
 static const char *g_rootfs;
 static FILE *g_log;
+static int g_timeout_sec = 10; /* watchdog; 0 disables */
+static int g_no_seccomp = 0;   /* diagnostic: loader only (qemu test) */
+static volatile sig_atomic_t g_sigchld = 0;
+static void on_sigchld(int sig) { (void)sig; g_sigchld = 1; }
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -454,28 +461,115 @@ static void handle_path_op(int nfd, struct seccomp_notif *req, pid_t pid) {
     respond(nfd, req, val, err, 0);
 }
 
+static void dump_proc_state(pid_t pid, const char *why) {
+    fprintf(stderr, "skernel: watchdog: %s (guest pid %d)\n", why, pid);
+    fprintf(g_log, "skernel: watchdog: %s (guest pid %d)\n", why, pid);
+    const char *names[] = { "status", "wchan", "stack", "syscall" };
+    for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) {
+        char path[128], buf[2048];
+        snprintf(path, sizeof(path), "/proc/%d/%s", pid, names[i]);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        buf[n] = 0;
+        fprintf(stderr, "--- /proc/%d/%s ---\n%s\n", pid, names[i], buf);
+        fprintf(g_log, "--- /proc/%d/%s ---\n%s\n", pid, names[i], buf);
+    }
+    fflush(g_log);
+}
+
+/* Reap child if it exited; returns exit code or -1 if still running. */
+static int reap(pid_t child, int block) {
+    int status;
+    pid_t w = waitpid(child, &status, block ? 0 : WNOHANG);
+    if (w != child) return -1;
+    if (WIFEXITED(status)) {
+        fprintf(stderr, "skernel: guest exited normally, code %d\n",
+                WEXITSTATUS(status));
+        fprintf(g_log, "skernel: guest exited normally, code %d\n",
+                WEXITSTATUS(status));
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        fprintf(stderr, "skernel: guest killed by signal %d (%s)%s\n",
+                WTERMSIG(status), strsignal(WTERMSIG(status)),
+                WCOREDUMP(status) ? " (core dumped)" : "");
+        fprintf(g_log, "skernel: guest killed by signal %d (%s)%s\n",
+                WTERMSIG(status), strsignal(WTERMSIG(status)),
+                WCOREDUMP(status) ? " (core dumped)" : "");
+        return 128 + WTERMSIG(status);
+    }
+    return 1;
+}
+
 static int supervise(int nfd, pid_t child) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigchld;
+    sigaction(SIGCHLD, &sa, NULL); /* no SA_RESTART: poll must wake */
+    long notifies = 0;
+    char last_syscall[128] = "(none yet)";
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
     for (;;) {
-        int status;
-        pid_t w = waitpid(child, &status, WNOHANG);
-        if (w == child) {
-            if (WIFEXITED(status)) return WEXITSTATUS(status);
-            if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+        int rc = reap(child, 0);
+        if (rc >= 0) { fflush(g_log); return rc; }
+        int slice_ms = 200;
+        if (g_timeout_sec > 0) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long elapsed = now.tv_sec - start.tv_sec;
+            if (elapsed >= g_timeout_sec) {
+                char why[256];
+                snprintf(why, sizeof(why),
+                         "no exit after %ds, %ld syscalls, last: %s",
+                         g_timeout_sec, notifies, last_syscall);
+                dump_proc_state(child, why);
+                kill(child, SIGKILL);
+                rc = reap(child, 1);
+                fflush(g_log);
+                return rc >= 0 ? rc : 124;
+            }
         }
+        struct pollfd pfd = { .fd = nfd, .events = POLLIN };
+        int pr = poll(&pfd, 1, slice_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            fprintf(stderr, "skernel: poll notify fd: %s\n", strerror(errno));
+            kill(child, SIGKILL);
+            return reap(child, 1);
+        }
+        if (pr == 0) continue; /* slice expired: re-check child/watchdog */
+        if (pfd.revents & (POLLHUP | POLLERR)) {
+            /* All tracees gone. Do NOT block in RECV here: v1 hung
+             * forever in RECV after the guest died instantly. */
+            rc = reap(child, 1);
+            fflush(g_log);
+            return rc >= 0 ? rc : 1;
+        }
+        if (!(pfd.revents & POLLIN)) continue;
         struct seccomp_notif req;
         memset(&req, 0, sizeof(req));
-        /* sizes are fixed by kernel ABI; RECV blocks until a syscall
-         * arrives or the tracee dies (then it fails with ENOENT). */
         if (ioctl(nfd, SECCOMP_IOCTL_NOTIF_RECV, &req) < 0) {
-            if (errno == EINTR) continue;
-            /* tracee gone: reap */
-            if (waitpid(child, &status, 0) == child) {
-                if (WIFEXITED(status)) return WEXITSTATUS(status);
-                if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+            if (errno == EINTR || errno == EAGAIN) continue;
+            if (errno == ENOENT) { /* tracee died racing us */
+                rc = reap(child, 1);
+                fflush(g_log);
+                return rc >= 0 ? rc : 1;
             }
-            return 1;
+            fprintf(stderr, "skernel: NOTIF_RECV: %s\n", strerror(errno));
+            kill(child, SIGKILL);
+            return reap(child, 1);
         }
+        notifies++;
         int nr = req.data.nr;
+        snprintf(last_syscall, sizeof(last_syscall), "%s (nr %d)",
+                 syscall_name(nr), nr);
+        if (notifies <= 20 || notifies % 100 == 0)
+            fprintf(stderr, "skernel: notify #%ld: [%d] %s\n",
+                    notifies, req.pid, syscall_name(nr));
         fprintf(g_log, "[%d] %s(%#llx, %#llx, %#llx, %#llx, %#llx, %#llx)\n",
                 req.pid, syscall_name(nr),
                 (unsigned long long)req.data.args[0],
@@ -502,6 +596,7 @@ static int supervise(int nfd, pid_t child) {
         } else {
             respond(nfd, &req, 0, 0, SECCOMP_USER_NOTIF_FLAG_CONTINUE);
         }
+        fflush(g_log);
     }
 }
 
@@ -541,17 +636,31 @@ static int install_filter(int ctrl_sock) {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) die("no_new_privs");
     int fd = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER,
                      SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog);
-    if (fd < 0) die("seccomp listener");
+    if (fd < 0) {
+        fprintf(stderr, "skernel: seccomp(SECCOMP_SET_MODE_FILTER, "
+                "NEW_LISTENER) failed: %s -- kernel may lack "
+                "CONFIG_SECCOMP_FILTER/user notification, or SELinux "
+                "denied it (check logcat avc)\n", strerror(errno));
+        _exit(127);
+    }
     return fd;
 }
 
 __attribute__((noreturn)) static void jump_to(uintptr_t entry, uintptr_t sp) {
+    /* Pin sp/entry to registers the asm does not clobber. v1 used plain
+     * "r" constraints: gcc allocated entry to x0, then "mov x0, xzr"
+     * zeroed it and "br x0" jumped to address 0 -- guest died with
+     * SIGSEGV before its first syscall (Edge 70, 2026-12-18). */
 #if defined(__aarch64__)
-    __asm__ volatile("mov sp, %0\n\tmov x0, xzr\n\tbr %1\n"
-                     :: "r"(sp), "r"(entry) : "memory");
+    register uintptr_t rsp __asm__("x24") = sp;
+    register uintptr_t rent __asm__("x25") = entry;
+    __asm__ volatile("mov sp, x24\n\tmov x0, xzr\n\tmov x29, xzr\n\tmov x30, xzr\n\tbr x25\n"
+                     :: "r"(rsp), "r"(rent) : "memory");
 #elif defined(__x86_64__)
-    __asm__ volatile("mov %0, %%rsp\n\txor %%rbp, %%rbp\n\txor %%rdx, %%rdx\n\tjmp *%1\n"
-                     :: "r"(sp), "r"(entry) : "memory");
+    register uintptr_t rsp __asm__("r12") = sp;
+    register uintptr_t rent __asm__("r13") = entry;
+    __asm__ volatile("mov %%r12, %%rsp\n\txor %%rbp, %%rbp\n\txor %%rdx, %%rdx\n\tjmp *%%r13\n"
+                     :: "r"(rsp), "r"(rent) : "memory");
 #else
 #error "unsupported arch"
 #endif
@@ -620,6 +729,7 @@ static void child_run(int sock, const char *guest_prog, char **guest_argv,
         { AT_HWCAP2, getauxval(AT_HWCAP2) },
         { AT_CLKTCK, (uintptr_t)sysconf(_SC_CLK_TCK) },
         { AT_EXECFN, (uintptr_t)arg_ptrs[0] },
+        { AT_SYSINFO_EHDR, getauxval(AT_SYSINFO_EHDR) },
         { AT_NULL, 0 },
     };
     int naux = sizeof(auxv) / sizeof(auxv[0]);
@@ -635,25 +745,52 @@ static void child_run(int sock, const char *guest_prog, char **guest_argv,
     w[k++] = 0;
     for (int i = 0; i < naux; i++) { w[k++] = auxv[i].type; w[k++] = auxv[i].val; }
 
+    fprintf(stderr,
+            "skernel: child %d loaded prog base=%#lx entry=%#lx phdr=%#lx "
+            "interp base=%#lx entry=%#lx sp=%p\n",
+            getpid(), (unsigned long)prog.base, (unsigned long)prog.entry,
+            (unsigned long)prog.phdr, (unsigned long)interp.base,
+            (unsigned long)interp.entry, (void *)sp);
+    if (g_no_seccomp) {
+        fprintf(stderr, "skernel: --no-seccomp: jumping to guest directly\n");
+        close(sock);
+        jump_to(interp.entry, (uintptr_t)sp);
+    }
+    /* NOTE: no stdio/syscalls between install_filter and send_fd --
+     * write() would trap to a supervisor that has no listener yet
+     * and deadlock (found in v2 host test). */
+    fprintf(stderr, "skernel: installing seccomp filter, then jumping\n");
     int nfd = install_filter(sock);
     if (send_fd(sock, nfd) < 0) die("send notify fd");
     char go;
     if (read(sock, &go, 1) != 1) die("wait go");
-    close(sock);
+    close(sock);   /* trapped + CONTINUEd by supervisor */
+    close(nfd);    /* guest must not inherit the listener */
     jump_to(interp.entry, (uintptr_t)sp);
 }
 
 int main(int argc, char **argv) {
     g_log = stderr;
+    setvbuf(stderr, NULL, _IOLBF, 0);
     int i = 1;
-    if (i + 1 < argc && !strcmp(argv[i], "--log")) {
-        g_log = fopen(argv[i + 1], "w");
-        if (!g_log) die("open log");
-        i += 2;
+    while (i < argc) {
+        if (i + 1 < argc && !strcmp(argv[i], "--log")) {
+            g_log = fopen(argv[i + 1], "w");
+            if (!g_log) die("open log");
+            setvbuf(g_log, NULL, _IOLBF, 0);
+            i += 2;
+        } else if (i + 1 < argc && !strcmp(argv[i], "--timeout")) {
+            g_timeout_sec = atoi(argv[i + 1]);
+            i += 2;
+        } else if (!strcmp(argv[i], "--no-seccomp")) {
+            g_no_seccomp = 1;
+            i += 1;
+        } else break;
     }
     if (argc - i < 2) {
         fprintf(stderr,
-                "usage: skernel [--log FILE] ROOTFS GUEST_PROG [ARGS...]\n");
+                "usage: skernel [--log FILE] [--timeout SEC] [--no-seccomp] "
+                "ROOTFS GUEST_PROG [ARGS...]\n");
         return 2;
     }
     g_rootfs = argv[i];
@@ -671,6 +808,28 @@ int main(int argc, char **argv) {
         _exit(127);
     }
     close(socks[1]);
+    fprintf(stderr, "skernel: supervisor pid %d, guest child pid %d, "
+            "timeout %ds\n", getpid(), child, g_timeout_sec);
+    if (g_no_seccomp) {
+        close(socks[0]);
+        /* no supervisor: just reap with watchdog */
+        struct timespec start;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        for (;;) {
+            int rc = reap(child, 0);
+            if (rc >= 0) return rc;
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if (g_timeout_sec > 0 &&
+                now.tv_sec - start.tv_sec >= g_timeout_sec) {
+                dump_proc_state(child, "no-seccomp watchdog");
+                kill(child, SIGKILL);
+                return reap(child, 1);
+            }
+            struct timespec ts = { 0, 100 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+    }
     int nfd = recv_fd(socks[0]);
     if (nfd < 0) {
         fprintf(stderr, "skernel: child failed before seccomp setup\n");
@@ -678,6 +837,7 @@ int main(int argc, char **argv) {
         waitpid(child, &status, 0);
         return 1;
     }
+    fprintf(stderr, "skernel: listener fd received (%d), sending go\n", nfd);
     if (write(socks[0], "G", 1) != 1) die("go signal");
     close(socks[0]);
     int rc = supervise(nfd, child);
