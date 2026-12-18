@@ -16,9 +16,26 @@ exploration is clean-room at the concept level and must not copy its code
 into this MIT-licensed tree.
 
 Target host: Motorola Edge 70, 8 GB RAM, Snapdragon 7 Gen 4, Android 16,
-fully stock, locked bootloader. Guest: Galaxy S23 (SM-S916B) stock
-userspace from a firmware package the user supplies. No Samsung firmware
-is distributed with any of this.
+fully stock, locked bootloader. Guest: Galaxy S23 stock userspace from
+a firmware package the user supplies — the package actually obtained
+and extracted is SM-S911B (dm1q) EUX S911BXXS8CYBD, Android 14 /
+One UI 6.1.1, which serves skernel (same SoC/userspace) even though
+the faithful emulator port is tied to the S23+ (dm2q). No Samsung
+firmware is distributed with any of this.
+
+## Status (2026-12-18)
+
+- **P0 done.** Firmware downloaded in the VM, AP MD5 verified, super
+  unpacked into 7 EROFS partitions (~13 GB extracted, local only).
+  Inventory: 5,908 ELF, 802 executables, 367 init services (48
+  Samsung), 69 HAL service executables, 41 APEX. Runtime APEX linker
+  located/extracted; rootfs mapping documented in `docs/P1_DESIGN.md`.
+- **P1 prototype built** (`skernel/skernel.c`, design in
+  `docs/P1_DESIGN.md`): custom ELF loader + seccomp-notify supervisor
+  with path rewriting and syscall logging. Guest `sh`/`toybox` proven
+  under qemu-user; supervisor logic proven on x86_64 with a host
+  binary; static aarch64 binary cross-compiled (584 KB). Remaining
+  gate: on-device run via adb on the Edge 70.
 
 ## Why Android-on-Android is easier than iOS-on-Android, in places
 

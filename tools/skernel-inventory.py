@@ -20,7 +20,8 @@ import struct
 import sys
 from collections import Counter, defaultdict
 
-PARTITIONS = ("system", "product", "vendor", "odm", "system_ext")
+PARTITIONS = ("system", "product", "vendor", "odm", "system_ext",
+              "system_dlkm", "vendor_dlkm")
 SAMSUNG_HINTS = ("samsung", "knox", "rkp", "sec_", "sem_", "skeymint",
                  "vaultkeeper", "tzdaemon", "keymaster", "gatekeeper")
 
@@ -111,7 +112,9 @@ def read_props(root):
     for part in PARTITIONS:
         for name in ("build.prop",):
             for cand in (os.path.join(root, part, name),
-                         os.path.join(root, part, "system", name)):
+                         os.path.join(root, part, "system", name),
+                         os.path.join(root, part, "etc", name),
+                         os.path.join(root, part, "system", "etc", name)):
                 try:
                     with open(cand, encoding="utf-8", errors="replace") as fh:
                         for line in fh:
@@ -192,13 +195,25 @@ def main():
                                for h in SAMSUNG_HINTS)]
     execs = [(r, e) for r, e in binaries if e["interp"]]
 
+    def first(*keys):
+        for k in keys:
+            if props.get(k):
+                return props[k]
+        return None
+
     report = {
         "partitions": part_stats,
-        "fingerprint": props.get("ro.build.fingerprint"),
+        "fingerprint": first("ro.build.fingerprint",
+                             "ro.system.build.fingerprint",
+                             "ro.vendor.build.fingerprint",
+                             "ro.product.build.fingerprint"),
         "sdk": props.get("ro.build.version.sdk"),
         "release": props.get("ro.build.version.release"),
-        "model": props.get("ro.product.model"),
-        "device": props.get("ro.product.device"),
+        "model": first("ro.product.model", "ro.product.system.model",
+                       "ro.product.vendor.model", "ro.product.product.model"),
+        "device": first("ro.product.device", "ro.product.vendor.device",
+                        "ro.product.system.device",
+                        "ro.product.product.device"),
         "elf_total": len(binaries),
         "elf_executables": len(execs),
         "machines": dict(machine_counter),
