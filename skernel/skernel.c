@@ -4140,7 +4140,9 @@ static void binder_check_deaths(int nfd) {
 /* ioctl on a binder fd. May defer the notify (blocking read). */
 static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
                                 struct tracee *t, int domain) {
-    unsigned long cmd = req->data.args[1];
+    /* ioctl request is 32-bit; musl sign-extends it (int prototype),
+     * bionic/glibc zero-extend. Kernel truncates -- so do we. */
+    unsigned long cmd = req->data.args[1] & 0xffffffffUL;
     uint64_t arg = req->data.args[2];
     struct bproc *p = bproc_get(t->tgid, domain, 1);
     if (p->event_fd < 0) {
