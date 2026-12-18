@@ -8,7 +8,7 @@ from `nativeLibraryDir` (`libskernel.so`, extractNativeLibs) running
 `/system/bin/p3-test`. Output streams to the UI and logcat tag `P4A`.
 Success marker: `P4A-RESULT PASS (Found 1 manager in app domain)`.
 
-Guest files (`rootfs-p4.tar.gz`) are bundled into the APK at build
+Guest files (`rootfs-p5.tar.gz`) are bundled into the APK at build
 time from a local path only — never committed to this repo.
 
 ## Build (manual, no gradle)
@@ -22,7 +22,7 @@ JAVA_HOME=/path/jdk17 \
 BUILD_TOOLS=/path/build-tools \
 ANDROID_JAR=/path/android.jar \
 SKERNEL_BIN=/path/skernel-aarch64 \
-ROOTFS_TGZ=/path/rootfs-p4.tar.gz \
+ROOTFS_TGZ=/path/rootfs-p5.tar.gz \
 OUT_APK=/path/skernel-p4a.apk \
 ./build.sh
 ```

@@ -58,3 +58,35 @@ frame_test-musl: frame_test.c binder_test.c
 frame_test: frame_test.c binder_test.c
 	$(CC) -O2 -Wall -Wextra -std=c11 -fno-stack-protector \
 	    -static-pie -pthread -o $@ frame_test.c
+
+# P5a guest C++ binaries: fake gralloc mapper + real libgui client.
+# They link against guest (Samsung A14) libraries by path -- build
+# time only, guest libs are never committed. Needs libc++ headers
+# (llvm-project libcxx/include + libcxxabi/include, tag llvmorg-18)
+# and musl headers for C declarations:
+#   make fake_mapper libgui_test \
+#     LIBCXX_INC=.../libcxx/include LIBCXXABI_INC=.../libcxxabi/include \
+#     MUSL_INC=.../aarch64-linux-musl/include \
+#     GUEST_LIB64=.../super_dump/system/system/lib64 \
+#     GUEST_LIB64_REAL=.../rootfs/system/lib64
+# GUEST_LIB64_REAL first: super_dump libc.so/libdl.so are symlinks
+# into the runtime APEX (broken on host); rootfs copies are real.
+GUEST_CXXFLAGS = -x c++ --target=aarch64-linux-android -nostdinc \
+    -nostdinc++ -Icxxinc -I$(LIBCXX_INC) -I$(LIBCXXABI_INC) \
+    -isystem $(MUSL_INC) -fno-exceptions -fno-rtti \
+    -fno-stack-protector -std=c++17 -fPIC -O2 -Wall
+
+fake_mapper: fake_mapper.cpp guest_abi.h
+	clang $(GUEST_CXXFLAGS) -c fake_mapper.cpp -o fake_mapper.o
+	clang --target=aarch64-linux-android -nostdlib -fuse-ld=lld \
+	    -shared -o android.hardware.graphics.mapper@4.0-impl-skernel.so \
+	    fake_mapper.o -L$(GUEST_LIB64_REAL) -L$(GUEST_LIB64) \
+	    -lutils -lc++ -lc -lm -ldl -Wl,--no-undefined \
+	    -Wl,-soname,android.hardware.graphics.mapper@4.0-impl-skernel.so
+
+libgui_test: libgui_test.cpp guest_abi.h
+	clang $(GUEST_CXXFLAGS) -c libgui_test.cpp -o libgui_test.o
+	clang --target=aarch64-linux-android -nostdlib -fuse-ld=lld \
+	    -pie -o $@ libgui_test.o \
+	    -L$(GUEST_LIB64_REAL) -L$(GUEST_LIB64) \
+	    -lgui -lbinder -lui -lutils -lcutils -llog -lc++ -lc -lm -ldl

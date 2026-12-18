@@ -3481,8 +3481,29 @@ static void virt_sf_init(void) {
     s->node = sf->id;
     s->next = g_bservices;
     g_bservices = s;
+    /* P5a shortcut: pre-created surface whose producer is directly
+     * reachable as service "skernel.producer", so a real libgui
+     * client can construct android::Surface on it without the
+     * SurfaceComposerClient/BLAST transaction path yet. */
+    struct vsurf *v = calloc(1, sizeof(*v));
+    snprintf(v->name, sizeof(v->name), "libgui");
+    v->w = 720; v->h = 1280; v->format = 1; /* RGBA_8888 */
+    struct bnode *handle = virt_node_new(VIRT_HANDLE);
+    struct bnode *gbp = virt_node_new(VIRT_GBP);
+    v->handle_node = handle->id;
+    v->producer_node = gbp->id;
+    for (int i = 0; i < 4; i++) v->slots[i].memfd = -1;
+    v->next = g_vsurfs;
+    g_vsurfs = v;
+    struct bservice *p = calloc(1, sizeof(*p));
+    snprintf(p->name, sizeof(p->name), "skernel.producer");
+    p->node = gbp->id;
+    p->next = g_bservices;
+    g_bservices = p;
     fprintf(g_log, "  binder: virtual SurfaceFlinger registered "
-            "(supervisor ISurfaceComposer subset, P4b)\n");
+            "(supervisor ISurfaceComposer subset, P4b); "
+            "skernel.producer surface '%s' %ux%u (P5a)\n",
+            v->name, v->w, v->h);
 }
 
 static void virt_write_frame(struct vsurf *v, struct vsurf_slot *slot) {
@@ -3624,16 +3645,22 @@ static void binder_virt_txn(struct bproc *from, struct bnode *node,
                 break;
             }
             parcel_wr_i32(&w, 1); /* nonNull */
-            /* GraphicBuffer flattenable */
-            parcel_wr_i32(&w, 13 * 4 + 2 * 4); /* flattened len */
+            /* GraphicBuffer flattenable. Handle ints carry the
+             * buffer description for the fake mapper (P5a):
+             * {'SKGB', slot, w, h, stride, format, usageLo,
+             *  usageHi, idLo, idHi} */
+            parcel_wr_i32(&w, 13 * 4 + 10 * 4); /* flattened len */
             parcel_wr_i32(&w, 1); /* fdCount */
-            int32_t gb[15] = {
+            int32_t gb[23] = {
                 0x47423031 /*'GB01'*/, (int32_t)v->w, (int32_t)v->h,
                 (int32_t)v->w /*stride*/, (int32_t)v->format,
                 1 /*layerCount*/, 0x33 /*usage SW read|write*/,
                 0, (int32_t)(0x534b0000U + (uint32_t)slot),
-                0 /*generation*/, 1 /*numFds*/, 2 /*numInts*/,
-                0 /*usage hi*/, 0x534b4742 /*'SKGB'*/, slot };
+                0 /*generation*/, 1 /*numFds*/, 10 /*numInts*/,
+                0 /*usage hi*/, 0x534b4742 /*'SKGB'*/, slot,
+                (int32_t)v->w, (int32_t)v->h, (int32_t)v->w,
+                (int32_t)v->format, 0x33, 0,
+                (int32_t)(0x534b0000U + (uint32_t)slot), 0 };
             parcel_wr_bytes(&w, gb, sizeof(gb));
             install_offs[n_install] = w.size;
             install_fds[n_install] = v->slots[slot].memfd;
@@ -3659,7 +3686,9 @@ static void binder_virt_txn(struct bproc *from, struct bnode *node,
             }
             struct vsurf_slot *sl = &v->slots[slot];
             size_t need = (size_t)v->w * v->h * 4;
+            int realloced = 0;
             if (sl->memfd < 0 || sl->size != need) {
+                realloced = 1;
                 if (sl->map) munmap(sl->map, sl->size);
                 if (sl->memfd >= 0) close(sl->memfd);
                 sl->memfd = memfd_create("skernel-gralloc",
@@ -3680,10 +3709,10 @@ static void binder_virt_txn(struct bproc *from, struct bnode *node,
                     "slot %d (memfd)\n", v->w, v->h, fmt, slot);
             parcel_wr_i32(&w, slot);
             parcel_wr_i32(&w, 0); /* fence nonNull=false */
-            parcel_wr_i32(&w, 0); /* status; BUFFER_NEEDS_REALLOCATION
-                                     bit not set: client must
-                                     requestBuffer when slot new --
-                                     raw client always does */
+            /* status: BUFFER_NEEDS_REALLOCATION (1<<0) when the
+             * slot was (re)allocated; real libgui Surface only
+             * requestBuffers then, raw frame_test always does. */
+            parcel_wr_i32(&w, realloced ? 1 : 0);
             break;
         }
         case 6: { /* queueBuffer(slot, QueueBufferInput) */
@@ -3706,18 +3735,32 @@ static void binder_virt_txn(struct bproc *from, struct bnode *node,
         case 8: { /* query(what) */
             int32_t what = parcel_rd_i32(&r);
             int32_t val = 0;
-            /* NATIVE_WINDOW_WIDTH=1 HEIGHT=2 FORMAT=3
-             * MIN_UNDEQUEUED_BUFFERS=4 QUEUES_TO_WINDOW_COMPOSER=5
-             * CONSUMER_RUNNING_BEHIND=6 DEFAULT_WIDTH=7
-             * DEFAULT_HEIGHT=8 TRANSFORM_HINT=9 */
-            if (what == 1 || what == 7) val = (int32_t)v->w;
-            else if (what == 2 || what == 8) val = (int32_t)v->h;
-            else if (what == 3) val = (int32_t)v->format;
-            else if (what == 5) val = 1;
+            /* system/window.h ANativeWindowQuery (verified against
+             * guest libgui Surface::query jump table, P5a):
+             * WIDTH=0 HEIGHT=1 FORMAT=2 MIN_UNDEQUEUED_BUFFERS=3
+             * QUEUES_TO_WINDOW_COMPOSER=4 CONSUMER_RUNNING_BEHIND=5
+             * DEFAULT_WIDTH=6 DEFAULT_HEIGHT=7 TRANSFORM_HINT=8
+             * NO_BUFFER_AGE=9 ... DEFAULT_DATASPACE=11
+             * CONSUMER_USAGE_BITS=12 */
+            if (what == 0 || what == 6) val = (int32_t)v->w;
+            else if (what == 1 || what == 7) val = (int32_t)v->h;
+            else if (what == 2) val = (int32_t)v->format;
+            else if (what == 4) val = 1;
+            else if (what == 12) val = 0x33; /* consumer usage SW */
+            fprintf(g_log, "  sf: query(%d) -> %d\n", what, val);
             parcel_wr_i32(&w, val);
             parcel_wr_i32(&w, 0);
             break;
         }
+        case 3: /* detachBuffer(slot) */
+        case 4: /* detachNextBuffer: status only (best effort) */
+        case 5: /* attachBuffer(slot, buffer) */
+            parcel_wr_i32(&w, 0);
+            break;
+        case 22: /* getLastQueuedBuffer: nonNull=false, status */
+            parcel_wr_i32(&w, 0);
+            parcel_wr_i32(&w, 0);
+            break;
         case 9: /* connect(listener?, api, controlledByApp) */
             parcel_wr_queue_output(&w, v, 0);
             parcel_wr_i32(&w, 0);
@@ -3842,7 +3885,8 @@ static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
             char ifc[128] = "", nm[160] = "";
             parcel_rd_string16(&pr, ifc, sizeof(ifc));
             parcel_rd_string16(&pr, nm, sizeof(nm));
-            if (!strcmp(nm, "SurfaceFlinger")) {
+            if (!strcmp(nm, "SurfaceFlinger") ||
+                !strcmp(nm, "skernel.producer")) {
                 binder_registry_txn(nfd, from, txn);
                 btxn_free(txn);
                 uint32_t br = BR_TRANSACTION_COMPLETE;

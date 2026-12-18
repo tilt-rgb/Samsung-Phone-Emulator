@@ -123,10 +123,11 @@ public class MainActivity extends Activity {
 
         log("P4A-STEP extract rootfs");
         deleteRec(rootfs);
-        extractTarGz(getAssets().open("rootfs-p4.tar.gz"), files);
+        extractTarGz(getAssets().open("rootfs-p5.tar.gz"), files);
         File p3test = new File(rootfs, "system/bin/p3-test");
         log("P4A extract done p3-test exists=" + p3test.exists()
-                + " p4-test exists=" + new File(rootfs, "system/bin/p4-test").exists());
+                + " p4-test exists=" + new File(rootfs, "system/bin/p4-test").exists()
+                + " p5-test exists=" + new File(rootfs, "system/bin/p5-test").exists());
 
         File probe = new File(ai.nativeLibraryDir, "libprobe.so");
         log("P4A-STEP probe exec " + probe.getAbsolutePath()
@@ -188,6 +189,28 @@ public class MainActivity extends Activity {
         log(p4pass ? "P4B-RESULT PASS (guest frame on SurfaceView, seq="
                         + lastFrameSeq + ")"
                    : "P4B-RESULT FAIL (see output above; log=" + log4
+                        + " frameSeq=" + lastFrameSeq + ")");
+        // P5a: real guest libgui client + fake gralloc mapper.
+        // Pattern is diagonal gradient + white square + magenta
+        // border, distinct from frame_test's vertical bars.
+        int seqBefore5 = lastFrameSeq;
+        File log5 = new File(files, "p5a.log");
+        String[] cmd5 = new String[]{
+                skernel.getAbsolutePath(),
+                "--log", log5.getAbsolutePath(),
+                "--timeout", "60",
+                "--frame-file", frameFile.getAbsolutePath(),
+                rootfs.getAbsolutePath(),
+                "/system/bin/sh", "/system/bin/p5-test"};
+        StringBuilder captured5 = new StringBuilder();
+        int rc5 = runProcess(cmd5, files, 120, captured5);
+        log("P5A skernel exit=" + rc5);
+        String s5 = captured5.toString();
+        boolean p5pass = s5.contains("LIBGUI-TEST PASS")
+                && lastFrameSeq > seqBefore5;
+        log(p5pass ? "P5A-RESULT PASS (real libgui frame on SurfaceView, seq="
+                        + lastFrameSeq + ")"
+                   : "P5A-RESULT FAIL (see output above; log=" + log5
                         + " frameSeq=" + lastFrameSeq + ")");
         log("P4A hint: adb logcat -s P4A ; avc denials: adb logcat | grep -i avc");
     }

@@ -113,8 +113,8 @@ int main(int argc, char **argv) {
     if (rc != 0) { printf("FRAME-TEST FAIL connect rc=%d\n", rc); return 1; }
     printf("frame_test: producer connected\n");
 
-    /* query WIDTH/HEIGHT, code 8 */
-    for (int what = 1; what <= 2; what++) {
+    /* query WIDTH=0/HEIGHT=1 (system/window.h), code 8 */
+    for (int what = 0; what <= 1; what++) {
         memset(&in, 0, sizeof(in));
         p_token(&in, "android.gui.IGraphicBufferProducer");
         p_i32(&in, what);
@@ -139,7 +139,8 @@ int main(int argc, char **argv) {
         int32_t slot = r_i32(&r);
         int32_t fence_nonnull = r_i32(&r);
         int32_t status = r_i32(&r);
-        if (slot < 0 || slot >= 4 || status != 0) {
+        /* status may carry BUFFER_NEEDS_REALLOCATION (1<<0) */
+        if (slot < 0 || slot >= 4 || (status & ~1) != 0) {
             printf("FRAME-TEST FAIL dequeue slot=%d status=%d\n",
                    slot, status);
             return 1;
@@ -156,8 +157,10 @@ int main(int argc, char **argv) {
             int32_t nonnull = r_i32(&r);
             int32_t flat_len = r_i32(&r);
             int32_t fd_count = r_i32(&r);
-            int32_t gb[15];
-            for (int i = 0; i < 15; i++) gb[i] = r_i32(&r);
+            int32_t gb[32] = { 0 };
+            int gb_words = flat_len / 4;
+            if (gb_words > 32) gb_words = 32;
+            for (int i = 0; i < gb_words; i++) gb[i] = r_i32(&r);
             struct binder_fd_object fo;
             memset(&fo, 0, sizeof(fo));
             if (r.pos + sizeof(fo) <= r.size)

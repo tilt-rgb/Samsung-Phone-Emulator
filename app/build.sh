@@ -3,7 +3,7 @@
 # Requires: JDK 17, Android build-tools (aapt2/d8/zipalign/apksigner),
 # platform android.jar, aarch64-linux-gnu-gcc.
 # Env: JAVA_HOME, BUILD_TOOLS (dir with aapt2), ANDROID_JAR,
-#      SKERNEL_BIN (aarch64 static-pie skernel), ROOTFS_TGZ (rootfs-p4.tar.gz
+#      SKERNEL_BIN (aarch64 static-pie skernel), ROOTFS_TGZ (rootfs-p5.tar.gz
 #      WITH guest files — local only, never commit), OUT_APK.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -26,7 +26,7 @@ d8 --lib "$ANDROID_JAR" --min-api 26 --output "$WORK/dex" \
 
 echo "== aapt2 link (manifest + assets)"
 mkdir -p "$WORK/assets"
-cp "$ROOTFS_TGZ" "$WORK/assets/rootfs-p4.tar.gz"
+cp "$ROOTFS_TGZ" "$WORK/assets/rootfs-p5.tar.gz"
 aapt2 link -I "$ANDROID_JAR" --manifest AndroidManifest.xml \
     -A "$WORK/assets" -o "$WORK/unsigned.apk" \
     --min-sdk-version 26 --target-sdk-version 35
