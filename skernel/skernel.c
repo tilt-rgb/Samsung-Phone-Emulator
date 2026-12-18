@@ -467,6 +467,35 @@ static int load_elf_raw(const char *host_path, struct loaded *out) {
     return 0;
 }
 
+/* Load PT_INTERP, with fallback: early-boot daemons (servicemanager,
+ * hwservicemanager, init) name /system/bin/bootstrap/linker64, which
+ * a trimmed rootfs may not carry. The bootstrap and APEX linkers are
+ * the same bionic linker built for pre-APEX boot; if the named interp
+ * is missing but /system/bin/linker64 exists, use it and say so.
+ * Raw-syscall only (SIGSYS handler safe). */
+static int load_interp(const char *guest_interp, struct loaded *out) {
+    char host_interp[PATH_MAX];
+    int r = resolve_guest_buf(guest_interp, 0, host_interp,
+                              sizeof(host_interp));
+    if (r < 0) return r;
+    r = load_elf_raw(host_interp, out);
+    if (r != -ENOENT || !xstrcmp(guest_interp, "/system/bin/linker64"))
+        return r;
+    char host_fb[PATH_MAX];
+    if (resolve_guest_buf("/system/bin/linker64", 0, host_fb,
+                          sizeof(host_fb)) < 0)
+        return r;
+    int r2 = load_elf_raw(host_fb, out);
+    if (r2 < 0) return r;
+    static const char pre[] = "skernel: interp ";
+    static const char post[] =
+        " missing in rootfs, falling back to /system/bin/linker64\n";
+    RS(__NR_write, 2, (long)pre, (long)(sizeof(pre) - 1));
+    RS(__NR_write, 2, (long)guest_interp, (long)xstrlen(guest_interp));
+    RS(__NR_write, 2, (long)post, (long)(sizeof(post) - 1));
+    return 0;
+}
+
 __attribute__((noreturn)) static void jump_to(uintptr_t entry, uintptr_t sp) {
     /* Pin sp/entry to registers the asm does not clobber (v1 bug:
      * entry allocated to x0, then zeroed, br to address 0). */
@@ -716,10 +745,7 @@ static int guest_exec(const char *guest_abs, char **argv, char **envp,
     if (r < 0) return r;
     interp = prog;
     if (prog.interp[0]) {
-        char host_interp[PATH_MAX];
-        r = resolve_guest_buf(prog.interp, 0, host_interp, sizeof(host_interp));
-        if (r < 0) return r;
-        r = load_elf_raw(host_interp, &interp);
+        r = load_interp(prog.interp, &interp);
         if (r < 0) return r;
     }
     if (argc == 0) { /* execve with empty argv: synthesize argv[0] */
@@ -4386,9 +4412,7 @@ static void child_run(int sock, const char *guest_prog, char **guest_argv,
     if (r < 0) { errno = -r; die("load guest prog"); }
     interp = prog;
     if (prog.interp[0]) {
-        char host_interp[PATH_MAX];
-        resolve_guest_buf(prog.interp, 0, host_interp, sizeof(host_interp));
-        r = load_elf_raw(host_interp, &interp);
+        r = load_interp(prog.interp, &interp);
         if (r < 0) { errno = -r; die("load interp"); }
     }
     /* environment: inherit host, add guest basics */

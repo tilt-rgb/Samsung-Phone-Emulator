@@ -35,6 +35,21 @@ On-device P3 test (2026-12-18) found two bugs, both fixed:
    count so guest loops cannot explode the log. binder: log lines
    are never suppressed.
 
+Retest on device: BINDER_TEST PASSED (register/echo/fd passing/
+oneway/death/DEAD_REPLY), SELinux lie `u:r:su:s0` ok, supervisor
+registry `service list` -> Found 0. Remaining failure: real guest
+servicemanager exec ENOENT -- its PT_INTERP is
+/system/bin/bootstrap/linker64 (also hwservicemanager, init;
+surfaceflinger/app_process64 use /system/bin/linker64), missing from
+the bundle. Fix: bundle now carries system/bin/bootstrap/linker64 +
+system/lib64/bootstrap/{libc,libdl,libdl_android,libm}.so (bootstrap
+libc is byte-identical to the system copy already bundled), and the
+loader falls back to /system/bin/linker64 with a stderr warning when
+a named PT_INTERP is missing from the rootfs (bootstrap and APEX
+linkers are the same bionic linker). Both paths validated in VM
+(qemu --no-seccomp: servicemanager starts, fails only opening
+/dev/binder, as expected without the shim).
+
 ## Core idea: deferred seccomp notifications are blocking ioctls
 
 Every guest syscall already traps to the single-threaded supervisor
