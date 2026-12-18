@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/types.h>
@@ -273,6 +275,7 @@ static int transact(uint32_t handle, uint32_t code, struct parcel *in,
     return done == 1 ? 0 : done;
 }
 
+static void *g_binder_map;
 static int open_binder(void) {
     g_fd = open("/dev/binder", O_RDWR | O_CLOEXEC);
     if (g_fd < 0) return -1;
@@ -288,6 +291,35 @@ static int open_binder(void) {
                      MAP_PRIVATE | MAP_NORESERVE, g_fd, 0);
     if (map == MAP_FAILED) {
         printf("binder_test: mmap binder fd: %s\n", strerror(errno));
+        return -1;
+    }
+    g_binder_map = map;
+    return 0;
+}
+
+/* Idle binder fd must NOT poll ready (memfd backing made
+ * servicemanager's Looper spin on device); epoll likewise. */
+static int poll_idle_ok(void) {
+    struct pollfd pfd = { .fd = g_fd, .events = POLLIN };
+    int pr = poll(&pfd, 1, 200);
+    if (pr != 0) {
+        printf("binder_test: idle poll -> %d revents=%#x (want 0)\n",
+               pr, pfd.revents);
+        return -1;
+    }
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    if (ep < 0) return -1;
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = g_fd };
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, g_fd, &ev) < 0) {
+        printf("binder_test: epoll_ctl binder: %s\n", strerror(errno));
+        close(ep);
+        return -1;
+    }
+    struct epoll_event out;
+    int er = epoll_wait(ep, &out, 1, 200);
+    close(ep);
+    if (er != 0) {
+        printf("binder_test: idle epoll_wait -> %d (want 0)\n", er);
         return -1;
     }
     return 0;
@@ -320,6 +352,17 @@ static void server_main(int ready_pipe) {
     memcpy(w, &bc, 4);
     wlen = 4;
     for (;;) {
+        /* Block in poll like servicemanager's Looper: must wake
+         * when a transaction/cmd queues, not spin when idle. */
+        if (wlen == 0 && g_pending_len == 0) {
+            struct pollfd pfd = { .fd = g_fd, .events = POLLIN };
+            int pr = poll(&pfd, 1, 10000);
+            if (pr <= 0 || !(pfd.revents & POLLIN)) {
+                printf("server: poll binder -> %d revents=%#x %s\n",
+                       pr, pfd.revents, strerror(errno));
+                _exit(6);
+            }
+        }
         memcpy(w + wlen, g_pending, g_pending_len);
         wlen += g_pending_len;
         g_pending_len = 0;
@@ -437,6 +480,8 @@ int main(void) {
         return 1;
     }
     printf("ok: client binder open+version+mmap\n");
+    CHECK(poll_idle_ok() == 0,
+          "idle binder fd poll/epoll not ready (blocks)");
 
     /* ping + interface on handle 0 */
     struct parcel in = { 0 }, reply = { 0 };
@@ -567,6 +612,8 @@ int main(void) {
     p_string16(&in, "again");
     rc = transact(handle, 1, &in, &reply, 0);
     CHECK(rc == 2, "txn to dead service rc=%d (want dead reply)", rc);
+    CHECK(munmap(g_binder_map, 128 * 1024) == 0,
+          "munmap binder slot ok");
 
     printf(g_failures ? "BINDER_TEST FAILED (%d)\n"
                       : "BINDER_TEST PASSED\n", g_failures);

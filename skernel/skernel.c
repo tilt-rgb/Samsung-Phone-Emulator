@@ -40,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <poll.h>
 #include <signal.h>
@@ -1981,8 +1982,14 @@ static void addfd_respond(int nfd, struct seccomp_notif *req,
 /* ------------------------------------------------------------------ */
 /* P3: userspace binder shim                                           */
 /*                                                                     */
-/* /dev/binder|hwbinder|vndbinder opens return a memfd (mmap works,   */
-/* which libbinder requires; poll always reports ready, documented).  */
+/* /dev/binder|hwbinder|vndbinder opens return an eventfd the        */
+/* supervisor signals when work is queued for that endpoint, so      */
+/* poll/epoll on the binder fd block when idle and wake on a         */
+/* transaction (a memfd here made servicemanager's Looper spin:      */
+/* epoll always ready, 100k sched_yield on device). libbinder's      */
+/* mmap of the fd is intercepted and answered with a per-domain VA   */
+/* slot beside the parcel arena (contents are never dereferenced;    */
+/* parcels arrive as arena pointers).                                */
 /* ioctl(BINDER_WRITE_READ) is intercepted: BC_* commands are parsed  */
 /* by the supervisor, transactions are routed between guest           */
 /* processes as opaque parcels (bytes + offsets), flat_binder_object  */
@@ -2002,6 +2009,10 @@ static void addfd_respond(int nfd, struct seccomp_notif *req,
 
 #define BINDER_ARENA_BASE 0x6000000000ULL
 #define BINDER_ARENA_SIZE (4 * 1024 * 1024)
+/* Fake binder mmap slots, one per domain, right after the arena in
+ * the same pre-fork mapping. */
+#define BINDER_MMAP_SIZE (1024 * 1024)
+#define BINDER_MAP_TOTAL (BINDER_ARENA_SIZE + 3 * BINDER_MMAP_SIZE)
 static uintptr_t g_binder_arena = 0; /* VA in every guest process */
 
 #define IOC(dir, type, nr, size) \
@@ -2056,7 +2067,12 @@ struct binder_fd_object {
 #define BINDER_SET_CONTEXT_MGR IOC(IOC_WRITE, 'b', 7, 4)
 #define BINDER_THREAD_EXIT IOC(IOC_WRITE, 'b', 8, 4)
 #define BINDER_VERSION IOC(3, 'b', 9, 4)
-#define BINDER_SET_CONTEXT_MGR_EXT IOC(IOC_WRITE, 'b', 13, 16)
+/* NB: size is sizeof(flat_binder_object)=24. With 16 the ioctl
+ * number never matched libbinder's, SET_CONTEXT_MGR_EXT fell into
+ * "unknown ioctl" and the real servicemanager never claimed the
+ * context manager on device (registry kept answering Found 0). */
+#define BINDER_SET_CONTEXT_MGR_EXT \
+    IOC(IOC_WRITE, 'b', 13, sizeof(struct flat_binder_object))
 #define BINDER_PROTOCOL_VERSION 8
 
 #define BC_TRANSACTION IOC(IOC_WRITE, 'c', 0, sizeof(struct binder_txn_data))
@@ -2170,6 +2186,7 @@ struct bproc {
     int domain;
     int alive;
     int nonblock;
+    int event_fd; /* supervisor dup of guest binder eventfd, -1 none */
     int max_threads;
     int looper_threads;
     int spawn_looper_pending;
@@ -2229,6 +2246,7 @@ static struct bproc *bproc_get(pid_t tgid, int domain, int create) {
     p->tgid = tgid;
     p->domain = domain;
     p->alive = 1;
+    p->event_fd = -1;
     p->next_handle = 1;
     p->next = g_bprocs;
     g_bprocs = p;
@@ -2267,6 +2285,28 @@ static struct bthread *bthread_get(pid_t tid) {
     return t;
 }
 
+/* Poll/epoll readiness for the guest binder fd (an eventfd):
+ * readable iff work is queued. Supervisor is single-threaded and
+ * does all queueing, so signal/drain here is race-free. */
+static void binder_signal(struct bproc *p) {
+    if (p->event_fd < 0) return;
+    uint64_t one = 1;
+    ssize_t n = write(p->event_fd, &one, sizeof(one));
+    (void)n; /* EAGAIN only at counter saturation; still readable */
+}
+static void binder_drain(struct bproc *p) {
+    if (p->event_fd < 0) return;
+    uint64_t v;
+    while (read(p->event_fd, &v, sizeof(v)) == (ssize_t)sizeof(v))
+        ;
+}
+static void binder_update_readiness(struct bproc *p) {
+    if (p->cmd_head || p->queue_head || p->spawn_looper_pending)
+        binder_signal(p);
+    else
+        binder_drain(p);
+}
+
 static void bproc_queue_cmd(struct bproc *p, const void *buf, size_t len) {
     struct bcmd *c = malloc(sizeof(*c));
     c->buf = malloc(len);
@@ -2276,6 +2316,7 @@ static void bproc_queue_cmd(struct bproc *p, const void *buf, size_t len) {
     if (p->cmd_tail) p->cmd_tail->next = c;
     else p->cmd_head = c;
     p->cmd_tail = c;
+    binder_signal(p);
 }
 static void bproc_queue_simple(struct bproc *p, uint32_t br) {
     bproc_queue_cmd(p, &br, 4);
@@ -2293,6 +2334,7 @@ static void bproc_queue_txn(struct bproc *p, struct btxn *txn) {
     if (p->queue_tail) p->queue_tail->next = txn;
     else p->queue_head = txn;
     p->queue_tail = txn;
+    binder_signal(p);
 }
 
 /* Arena allocator (supervisor-side bookkeeping per process). */
@@ -2533,8 +2575,10 @@ static void binder_try_deliver(int nfd, struct bproc *p) {
     if (!chosen) {
         /* Nobody waiting: ask for a looper thread next time a thread
          * of this process reads, if it may spawn more. */
-        if (p->queue_head && p->max_threads > p->looper_threads)
+        if (p->queue_head && p->max_threads > p->looper_threads) {
             p->spawn_looper_pending = 1;
+            binder_signal(p);
+        }
         return;
     }
     unsigned char *out = malloc(chosen->read_size ? chosen->read_size : 1);
@@ -2568,6 +2612,7 @@ static void binder_try_deliver(int nfd, struct bproc *p) {
     }
     if (used == 0) {
         free(out);
+        binder_update_readiness(p);
         return;
     }
     /* write read buffer + update write_read struct, then answer */
@@ -2585,6 +2630,7 @@ static void binder_try_deliver(int nfd, struct bproc *p) {
     if (*pp) *pp = chosen->next;
     respond(nfd, &chosen->req, 0, 0, 0);
     free(chosen);
+    binder_update_readiness(p);
     /* more may be deliverable to other waiters */
     binder_try_deliver(nfd, p);
 }
@@ -3117,6 +3163,10 @@ static void binder_proc_died(int nfd, pid_t tgid) {
     for (struct bproc *p = g_bprocs; p; p = p->next) {
         if (p->tgid != tgid || !p->alive) continue;
         p->alive = 0;
+        if (p->event_fd >= 0) {
+            close(p->event_fd);
+            p->event_fd = -1;
+        }
         fprintf(g_log, "  binder: proc %d domain %d died\n", tgid,
                 p->domain);
         /* drop its waiters: their notify ids are invalid now */
@@ -3203,6 +3253,12 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
     unsigned long cmd = req->data.args[1];
     uint64_t arg = req->data.args[2];
     struct bproc *p = bproc_get(t->tgid, domain, 1);
+    if (p->event_fd < 0) {
+        /* inherited binder fd (fork): grab a dup so we can signal
+         * readiness for this endpoint too */
+        int efd = pidfd_getfd_from(t->tgid, (int)req->data.args[0]);
+        if (efd >= 0) p->event_fd = efd;
+    }
     if (cmd == BINDER_VERSION) {
         int32_t v = BINDER_PROTOCOL_VERSION;
         if (arg && child_write(req->pid, arg, &v, 4) < 0)
@@ -3439,6 +3495,7 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
         if (rused)
             child_write(req->pid, wr.read_buffer, rbuf, rused);
         free(rbuf);
+        binder_update_readiness(p);
         respond(nfd, req, 0, 0, 0);
         return;
     }
@@ -3446,6 +3503,7 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
     if (p->nonblock) {
         wr.read_consumed = 0;
         child_write(req->pid, arg, &wr, sizeof(wr));
+        binder_update_readiness(p);
         respond(nfd, req, 0, -EAGAIN, 0);
         return;
     }
@@ -3464,23 +3522,31 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
     w->read_size = wr.read_size;
     w->next = g_bwaiters;
     g_bwaiters = w;
+    binder_drain(p); /* blocked in WRITE_READ: not poll-ready */
     fprintf(g_log, "  binder: tid %d blocked waiting (domain %d)\n",
             req->pid, domain);
 }
 
-/* Open fake binder device: memfd sized for libbinder's mmap. */
+/* Open fake binder device: an eventfd the supervisor signals when
+ * work queues for this endpoint, so guest poll/epoll block when
+ * idle (servicemanager Looper) and wake on transactions. mmap is
+ * intercepted separately; read/write are EINVAL like the real
+ * device. Reopen of same (proc,domain) dups the same eventfd, like
+ * the kernel's single binder_proc per process. */
 static int binder_open_fd(struct tracee *t, int domain, int flags) {
     struct bproc *p = bproc_get(t->tgid, domain, 1);
     p->alive = 1;
     p->nonblock = !!(flags & O_NONBLOCK);
-    int fd = memfd_create("skernel-binder", MFD_CLOEXEC);
-    if (fd < 0) return -errno;
-    if (ftruncate(fd, 1024 * 1024) < 0) {
-        int e = errno;
-        close(fd);
-        return -e;
+    if (p->event_fd < 0) {
+        int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (fd < 0) return -errno;
+        p->event_fd = fd;
+        binder_update_readiness(p);
     }
-    fprintf(g_log, "  binder: open domain %d by %d\n", domain, t->tgid);
+    int fd = dup(p->event_fd);
+    if (fd < 0) return -errno;
+    fprintf(g_log, "  binder: open domain %d by %d%s\n", domain,
+            t->tgid, p->nonblock ? " (nonblock)" : "");
     return fd;
 }
 
@@ -4085,7 +4151,8 @@ static int supervise(int nfd, pid_t initial) {
         struct tracee *t = get_tracee(req.pid);
         snprintf(last_syscall, sizeof(last_syscall), "%s (nr %d, pid %d)",
                  syscall_name(nr), nr, req.pid);
-        if (notifies <= 20 || notifies % 200 == 0)
+        if ((notifies <= 20 || notifies % 200 == 0) &&
+            nr != __NR_sched_yield)
             fprintf(stderr, "skernel: notify #%ld: [%d] %s\n",
                     notifies, req.pid, syscall_name(nr));
         if ((pid_t)req.pid == rep_pid && nr == rep_nr &&
@@ -4281,6 +4348,69 @@ static int supervise(int nfd, pid_t initial) {
                 respond_continue(nfd, &req);
             }
         }
+        else if (nr == __NR_mmap) {
+            int domain = 0;
+            int kind = tracee_fd_kind(t, (int)req.data.args[4], &domain);
+            if (kind != FDK_BINDER) {
+                respond_continue(nfd, &req);
+            } else if (req.data.args[1] > BINDER_MMAP_SIZE) {
+                fprintf(g_log, "  binder: mmap %llu bytes domain %d "
+                        "-> -EINVAL (over slot)\n",
+                        (unsigned long long)req.data.args[1], domain);
+                respond(nfd, &req, 0, -EINVAL, 0);
+            } else {
+                /* libbinder mmaps the driver fd (PROT_READ,
+                 * MAP_PRIVATE|MAP_NORESERVE) and never dereferences
+                 * it; parcels arrive as arena pointers. Answer with
+                 * the per-domain slot beside the arena. The fd is
+                 * an eventfd now, so a real mmap would fail. */
+                uintptr_t slot = g_binder_arena + BINDER_ARENA_SIZE +
+                                 (uintptr_t)domain * BINDER_MMAP_SIZE;
+                fprintf(g_log, "  binder: mmap domain %d %llu bytes "
+                        "-> slot %#lx\n", domain,
+                        (unsigned long long)req.data.args[1],
+                        (unsigned long)slot);
+                respond(nfd, &req, (int64_t)slot, 0, 0);
+            }
+        }
+        else if (nr == __NR_munmap || nr == __NR_mprotect ||
+                 nr == __NR_madvise) {
+            uintptr_t addr = req.data.args[0];
+            uintptr_t lo = g_binder_arena + BINDER_ARENA_SIZE;
+            uintptr_t hi = lo + 3 * BINDER_MMAP_SIZE;
+            if (g_binder_arena && addr >= lo && addr < hi) {
+                /* fake binder mmap slot: never really unmap/protect
+                 * the arena mapping */
+                fprintf(g_log, "  binder: %s on mmap slot %#lx "
+                        "-> faked ok\n", syscall_name(nr),
+                        (unsigned long)addr);
+                respond(nfd, &req, 0, 0, 0);
+            } else {
+                respond_continue(nfd, &req);
+            }
+        }
+        else if (nr == __NR_fcntl &&
+                 (req.data.args[1] == F_GETFL ||
+                  req.data.args[1] == F_SETFL)) {
+            int domain = 0;
+            int kind = tracee_fd_kind(t, (int)req.data.args[0], &domain);
+            if (kind != FDK_BINDER) {
+                respond_continue(nfd, &req);
+            } else {
+                struct bproc *p = bproc_get(t->tgid, domain, 1);
+                if (req.data.args[1] == F_GETFL) {
+                    respond(nfd, &req,
+                            O_RDWR | (p->nonblock ? O_NONBLOCK : 0),
+                            0, 0);
+                } else {
+                    p->nonblock = !!(req.data.args[2] & O_NONBLOCK);
+                    fprintf(g_log, "  binder: fcntl F_SETFL domain %d "
+                            "nonblock=%d by %d\n", domain,
+                            p->nonblock, t->tgid);
+                    respond(nfd, &req, 0, 0, 0);
+                }
+            }
+        }
         else if (nr == __NR_connect)
             handle_unix_socket_op(nfd, &req, t, 0);
         else if (nr == __NR_bind)
@@ -4317,10 +4447,9 @@ static int supervise(int nfd, pid_t initial) {
             /* handled */
         } else {
             /* Includes wait4, kill, getpid/getppid (real pids:
-             * wait/kill semantics need them), mmap/mprotect (binder
-             * fd is a memfd, so libbinder's mmap works), futex,
-             * sockets, poll/epoll (binder memfd always reads ready;
-             * the following WRITE_READ blocks in the shim). */
+             * wait/kill semantics need them), futex, sockets,
+             * poll/epoll (binder fd is a supervisor-signaled
+             * eventfd, so readiness is real). */
             respond_continue(nfd, &req);
         }
         fflush(g_log);
@@ -4758,7 +4887,7 @@ int main(int argc, char **argv) {
             0x3000000000ULL,
         };
         for (size_t i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
-            void *m = mmap((void *)bases[i], BINDER_ARENA_SIZE,
+            void *m = mmap((void *)bases[i], BINDER_MAP_TOTAL,
                            PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS |
                                MAP_FIXED_NOREPLACE,

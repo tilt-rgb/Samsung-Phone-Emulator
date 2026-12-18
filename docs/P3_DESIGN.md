@@ -69,19 +69,30 @@ behavior), and its eventual reply is queued per-thread
 
 ## Fake device
 
-- `open("/dev/binder"|"/dev/hwbinder"|"/dev/vndbinder")` returns a
-  memfd (1 MiB) installed via ADDFD, recorded per-process with its
-  domain (0/1/2). Memfd because libbinder `mmap`s the driver fd
-  (PROT_READ, MAP_PRIVATE, ~1 MiB) and that must succeed; a
-  socketpair/eventfd would fail mmap. Tradeoff: `poll`/`epoll` on
-  the fd always reports ready (regular file). In practice the
-  following `BINDER_WRITE_READ` blocks in the shim, so looper
-  threads block in the ioctl instead of spinning; a guest doing
-  timeout-0 poll loops would spin. Documented, accepted for P3.
+- `open("/dev/binder"|"/dev/hwbinder"|"/dev/vndbinder")` returns an
+  eventfd installed via ADDFD, recorded per-process with its domain
+  (0/1/2). The supervisor signals it when work queues for that
+  endpoint and drains it when the queue empties, so `poll`/`epoll`
+  block when idle and wake on transactions. (First version used a
+  memfd for mmap; on device servicemanager's Looper spun ~114k
+  `sched_yield` because epoll on a regular file is always ready,
+  and it never claimed the context manager — see below.)
+  libbinder's `mmap` of the driver fd (PROT_READ,
+  MAP_PRIVATE|MAP_NORESERVE, ~1 MiB, never dereferenced) is
+  intercepted and answered with a per-domain VA slot beside the
+  parcel arena; `munmap`/`mprotect`/`madvise` on the slot are faked.
+  `fcntl(F_GETFL/F_SETFL)` on the fd is intercepted so O_NONBLOCK
+  state is the shim's, not the eventfd's.
+- `BINDER_SET_CONTEXT_MGR_EXT` ioctl size must be
+  `sizeof(flat_binder_object)` = 24; it was defined as 16, so the
+  number never matched libbinder's, the claim fell into "unknown
+  ioctl", and the real servicemanager never became context manager
+  on device (registry kept answering `Found 0`). Fixed; claim
+  routing VM-validated with a raw-protocol claimer.
 - `stat`/`fstat` lie: character device 0666, rdev 10:235.
 - `read`/`write` on the fd: `-EINVAL`, like the kernel.
 - `close` marks the endpoint dead (nodes die, death notifications
-  fire), then CONTINUEs so the kernel really closes the memfd.
+  fire), then CONTINUEs so the kernel really closes the eventfd.
   `dup`/`dup3`/`fcntl(F_DUPFD*)` of binder (and SELinux query) fds
   are intercepted and re-installed via ADDFD so the supervisor's
   fd-kind map stays correct. Fork inherits the fd map from the
@@ -244,9 +255,10 @@ it, kills it, `service list` again (registry resumes).
 
 ## Known limits / next (P4)
 
-- `poll`/`epoll` on binder fd always ready (memfd); blocking
-  happens in the following WRITE_READ. servicemanager's 5s
-  timerfd therefore only fires when a transaction arrives.
+- `poll`/`epoll` readiness is per-endpoint, not per-thread: a
+  reply queued for one thread makes the fd readable for all
+  pollers of the process (kernel is similar; looper threads then
+  race into WRITE_READ and all but one block/EAGAIN there).
 - One binder endpoint per (process, domain): multiple opens of
   `/dev/binder` in one process merge into one binder_proc.
   Closing one fd kills the endpoint even if another remains open.
