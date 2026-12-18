@@ -1604,7 +1604,16 @@ static pid_t proc_tgid(pid_t tid) {
     char path[64], buf[2048];
     snprintf(path, sizeof(path), "/proc/%d/status", tid);
     int fd = open(path, O_RDONLY);
-    if (fd < 0) return tid;
+    if (fd < 0) {
+        /* Android hidepid/SELinux could block this; then threads
+         * look like processes and binder fd lookup breaks. Log it
+         * loudly (once per tid) instead of failing silently. */
+        fprintf(stderr, "skernel: proc_tgid(%d): open %s: %s\n",
+                tid, path, strerror(errno));
+        if (g_log) fprintf(g_log, "  proc_tgid(%d): %s\n", tid,
+                           strerror(errno));
+        return tid;
+    }
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
     if (n <= 0) return tid;
@@ -1640,9 +1649,16 @@ static struct tracee *get_tracee(pid_t pid) {
     strcpy(t->exe, g_initial_exe);
     /* Inherit fd map from parent process (fork inherits binder fd
      * and friends; the endpoint is shared, like the real kernel's
-     * binder_proc behind an inherited fd). */
+     * binder_proc behind an inherited fd). ONLY for a new process
+     * (tid == tgid): a new THREAD shares its process fd table and
+     * sibling search finds the records; inheriting the ppid
+     * process map into a thread tracee shadows the real records
+     * (stale fd N kind NORMAL from the parent process wins over
+     * the binder record) -> ioctl CONTINUE -> ENOTTY on the
+     * eventfd. That was the on-device ctx threadpool failure and
+     * likely the servicemanager threadpool spin. */
     pid_t ppid = proc_ppid(t->tgid);
-    if (ppid > 0 && ppid != t->tgid) {
+    if (pid == t->tgid && ppid > 0 && ppid != t->tgid) {
         for (struct tracee *p = g_tracees; p; p = p->next) {
             if (p->tgid == ppid && p->nfds > 0) {
                 memcpy(t->fds, p->fds, sizeof(t->fds));
@@ -1710,15 +1726,26 @@ static int tracee_count_fds(struct tracee *t, int kind, int domain) {
 /* fd record for (tgid, fd): threads share the process fd table, but
  * tracees are per-tid, so search siblings too. */
 static int tracee_fd_kind(struct tracee *t, int fd, int *domain) {
+    /* Prefer a special kind over NORMAL if stale duplicate records
+     * exist (defense in depth against fd-map inheritance bugs). */
+    int found = FDK_NORMAL, found_domain = 0, have = 0;
     for (struct tracee *s = g_tracees; s; s = s->next) {
         if (s->tgid != t->tgid) continue;
         for (int i = 0; i < s->nfds; i++)
             if (s->fds[i].fd == fd) {
-                if (domain) *domain = s->fds[i].domain;
-                return s->fds[i].kind;
+                if (!have || s->fds[i].kind != FDK_NORMAL) {
+                    found = s->fds[i].kind;
+                    found_domain = s->fds[i].domain;
+                    have = 1;
+                }
+                if (found != FDK_NORMAL) {
+                    if (domain) *domain = found_domain;
+                    return found;
+                }
             }
     }
-    return FDK_NORMAL;
+    if (domain) *domain = found_domain;
+    return found;
 }
 static void tracee_forget_fd(struct tracee *t, int fd) {
     for (struct tracee *s = g_tracees; s; s = s->next) {
@@ -4117,32 +4144,45 @@ static void spin_report(const char *why) {
     fflush(g_log);
 }
 
+/* Guest unix sockets live in the ABSTRACT namespace, named
+ * "\0skernel-<supervisor-pid>-<guest-abs-path>". Filesystem
+ * sockets under the rootfs worked in the VM but connect() got
+ * ENOENT on device (shell domain sock_file creation in
+ * /data/local/tmp is SELinux-restricted; bind failed silently).
+ * Abstract sockets need no file and no sock_file permission.
+ * The supervisor performs guest connect/bind itself, so both
+ * sides compute the same name from the supervisor pid. */
+static socklen_t guest_abstract_addr(struct sockaddr_un *un,
+                                     const char *guest_abs) {
+    memset(un, 0, sizeof(*un));
+    un->sun_family = AF_UNIX;
+    int n = snprintf(un->sun_path + 1, sizeof(un->sun_path) - 1,
+                     "skernel-%d-%s", (int)getpid(), guest_abs);
+    if (n < 0) n = 0;
+    if (n > (int)sizeof(un->sun_path) - 1)
+        n = (int)sizeof(un->sun_path) - 1;
+    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
+}
+
 static int g_logdw_listen = -1;
 static int g_logdw_clients[32];
 static void logdw_sink_setup(void) {
-    char dir[PATH_MAX], path[PATH_MAX];
-    snprintf(dir, sizeof(dir), "%s/dev/socket", g_rootfs);
-    char tmp[PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s/dev", g_rootfs);
-    mkdir(tmp, 0755);
-    mkdir(dir, 0755);
     for (int i = 0; i < 32; i++) g_logdw_clients[i] = -1;
-    /* one listener bound as logdw; logdr connects get ENOENT via
-     * rootfs translation (no reader daemon yet, fails fast) */
-    snprintf(path, sizeof(path), "%s/logdw", dir);
-    unlink(path);
     int s = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (s < 0) return;
+    if (s < 0) {
+        fprintf(stderr, "skernel: logdw sink socket: %s\n",
+                strerror(errno));
+        return;
+    }
     struct sockaddr_un un;
-    memset(&un, 0, sizeof(un));
-    un.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof(un.sun_path)) { close(s); return; }
-    strcpy(un.sun_path, path);
-    if (bind(s, (struct sockaddr *)&un, sizeof(un)) < 0) {
+    socklen_t alen = guest_abstract_addr(&un, "/dev/socket/logdw");
+    if (bind(s, (struct sockaddr *)&un, alen) < 0) {
+        fprintf(stderr, "skernel: logdw sink bind abstract: %s\n",
+                strerror(errno));
         close(s);
         return;
     }
-    chmod(path, 0666);
+    fprintf(stderr, "skernel: logdw sink listening (abstract)\n");
     g_logdw_listen = s; /* datagram: recv in supervise loop discards */
 }
 static void logdw_sink_drain(void) {
@@ -4196,26 +4236,23 @@ static void logdw_sink_drain(void) {
  * include NUL), reply s32 result. We advertise version 2 in props. */
 static int g_prop_listen = -1;
 static void prop_service_setup(void) {
-    char dir[PATH_MAX], path[PATH_MAX], tmp[PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s/dev", g_rootfs);
-    mkdir(tmp, 0755);
-    snprintf(dir, sizeof(dir), "%s/dev/socket", g_rootfs);
-    mkdir(dir, 0755);
-    snprintf(path, sizeof(path), "%s/property_service", dir);
-    unlink(path);
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (s < 0) return;
+    if (s < 0) {
+        fprintf(stderr, "skernel: property_service socket: %s\n",
+                strerror(errno));
+        return;
+    }
     struct sockaddr_un un;
-    memset(&un, 0, sizeof(un));
-    un.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof(un.sun_path)) { close(s); return; }
-    strcpy(un.sun_path, path);
-    if (bind(s, (struct sockaddr *)&un, sizeof(un)) < 0 ||
+    socklen_t alen = guest_abstract_addr(
+        &un, "/dev/socket/property_service");
+    if (bind(s, (struct sockaddr *)&un, alen) < 0 ||
         listen(s, 8) < 0) {
+        fprintf(stderr, "skernel: property_service bind/listen "
+                "abstract: %s\n", strerror(errno));
         close(s);
         return;
     }
-    chmod(path, 0666);
+    fprintf(stderr, "skernel: property_service listening (abstract)\n");
     g_prop_listen = s;
 }
 /* Pending property_service clients: the guest's write() is itself
@@ -4340,29 +4377,26 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
     un.sun_path[sizeof(un.sun_path) - 1] = 0;
     char guest_abs[PATH_MAX];
     normalize_guest(t->cwd, un.sun_path, guest_abs, sizeof(guest_abs));
-    char host[PATH_MAX];
-    if (resolve_guest_buf(guest_abs, 0, host, sizeof(host)) < 0 ||
-        strlen(host) >= sizeof(un.sun_path)) {
-        respond(nfd, req, 0, -ENAMETOOLONG, 0);
-        return;
-    }
     int sfd = pidfd_getfd_from(t->tgid, (int)req->data.args[0]);
     if (sfd < 0) {
+        fprintf(g_log, "  unix: pidfd_getfd(%d,%d) for %s %s: %s\n",
+                t->tgid, (int)req->data.args[0],
+                is_bind ? "bind" : "connect", guest_abs,
+                strerror(-sfd));
         respond(nfd, req, 0, sfd, 0);
         return;
     }
+    /* Abstract namespace (see guest_abstract_addr): filesystem
+     * sockets in the rootfs got ENOENT on device. */
     struct sockaddr_un hun;
-    memset(&hun, 0, sizeof(hun));
-    hun.sun_family = AF_UNIX;
-    strcpy(hun.sun_path, host);
-    if (is_bind) unlink(host);
-    int r = is_bind ? bind(sfd, (struct sockaddr *)&hun, sizeof(hun))
-                    : connect(sfd, (struct sockaddr *)&hun, sizeof(hun));
+    socklen_t alen = guest_abstract_addr(&hun, guest_abs);
+    int r = is_bind ? bind(sfd, (struct sockaddr *)&hun, alen)
+                    : connect(sfd, (struct sockaddr *)&hun, alen);
     int e = errno;
     close(sfd);
-    fprintf(g_log, "  unix: %s(%s) -> %s : %s\n",
-            is_bind ? "bind" : "connect", guest_abs, host,
-            r == 0 ? "ok" : strerror(e));
+    fprintf(g_log, "  unix: %s(%s) -> abstract %s : %s\n",
+            is_bind ? "bind" : "connect", guest_abs,
+            hun.sun_path + 1, r == 0 ? "ok" : strerror(e));
     if (r == 0) respond(nfd, req, 0, 0, 0);
     else respond(nfd, req, 0, -e, 0);
 }

@@ -304,3 +304,21 @@ guest parent no longer hangs clients; registry resumes).
 thread answering listServices via handle 0 with secctx delivery,
 registry resume after claimer death), property_service setprop, and
 logdw datagram. VM: BINDER_TEST PASSED repeatedly (10/10).
+
+On-device that bundle FAILED 3 while VM passed: ctx threadpool
+WRITE_READ got ENOTTY, property_service/logdw connect ENOENT,
+servicemanager sched_yield spin. Root causes found in code:
+(1) a new THREAD tracee inherited the fd map of its process's
+parent (ppid), whose stale fd records (kind NORMAL) shadowed the
+process's binder fd record in sibling search, so threadpool
+ioctls were CONTINUE'd onto the eventfd -> ENOTTY. Threads share
+the process fd table; inheritance is now only for new processes
+(tid == tgid), and fd-kind lookup prefers special kinds over
+NORMAL. VM fd numbering hid it. (2) Guest unix sockets were
+filesystem sockets under the rootfs; on device connect got ENOENT
+(shell-domain sock_file creation in /data/local/tmp is
+SELinux-restricted, bind failed silently). Guest sockets now live
+in the abstract namespace as
+"\0skernel-<supervisor-pid>-<guest-abs-path>", listeners log
+startup success/failure loudly. proc_tgid failures are also
+logged instead of silently treating threads as processes.
