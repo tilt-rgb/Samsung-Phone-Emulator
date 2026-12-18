@@ -157,3 +157,38 @@ chronological order; p6-test prints timestamped liveness every
 2s so early SIGKILL vs alive-no-draw is distinguishable.
 Rootfs version `p6-bootanim-fix2-diag`. VM: frame_test PASS
 90 frames, binder_test PASSED.
+
+## P6 fix3: SIGKILL was self-kill; parcelable markers (2026-12-18)
+
+Fix2 retest: QMGs opened, SF codes 3/6/7/9/14, display info
+replied, then `Killed`, exit137, DEAD before 12s, no
+createSurface/frame. Root cause proved by guest disassembly:
+
+- bootanimation `doCleanup()` logs `stopProcess() Call` /
+  `kill() Call`, then `kill(getpid(), 9)`. SIGKILL is its
+  normal cleanup when threadLoop ends early -- no external
+  killer (not supervisor/script/LMK/OOM).
+- threadLoop ended because getActiveDisplayMode failed:
+  BpSurfaceComposer reads Status, then
+  `Parcel::readParcelable`, which first consumes a non-null
+  marker i32 (writeParcelable writes 1). The supervisor
+  omitted that marker and the nested markers before
+  DisplayMode's Size and HdrCapabilities, with sizes 124/64.
+  Reader took 124 as marker, then size=1 (modes count) < 4,
+  returned -22. Real sizes: DynamicDisplayInfo 132B,
+  DisplayMode 68B. The fix2 note claiming shapes "match" was
+  wrong; the synthetic client mirrored the same wrong shape.
+- Same marker omission in CreateSurfaceResult reply; fixed
+  too before it could bite next.
+
+Fix3: markers+sizes in sf_write_dynamic_display_info and
+createSurface reply; frame_test/synth parse like guest Bp;
+lean death/dead-reply stderr logs (death-req, BR_DEAD_BINDER
+reason, BR_DEAD/FAILED_REPLY, proc-died) so any future
+external kill is distinguishable; app DIAG reserves separate
+quota for guestlog BootAnimation lines (last 14) vs other
+tier-1 (last 26) -- the decisive guestlog was crowded out.
+Rootfs version `p6-bootanim-fix3-parcelable-markers`.
+VM: SF-SYNTH PASS (display info exc=0 marker=1 size=132
+reply=140, mode 1080x2340 active=0, release+completed),
+FRAME-TEST PASS 90 frames, BINDER_TEST PASSED.

@@ -259,7 +259,7 @@ public class MainActivity extends Activity {
                         + "|guestlog|passthrough|dlopen|hal-open|hal-path"
                         + "|sku |check exit|rootfs-version|hwservicemanager"
                         + "|transport|waited|could not|missing|killed"
-                        + "|hw: |context manager|killed by signal"
+                        + "|hw: |context manager|killed by signal|death-req|BR_DEAD|BR_FAILED|proc-died"
                         + "|BootAnimation|bootanim|qmg|QMG|P6-|props |setprop|sf: (virt|layerState|bufferData|setTransactionState|frame #|getDynamicDisplayInfo|createSurface|setPowerMode|release|transactionCompleted)|binder: (checkService|getService|registry)|spin",
                 java.util.regex.Pattern.CASE_INSENSITIVE);
         // fix4 photo: DIAG tail was startup openat(mapper@*.so)
@@ -311,10 +311,22 @@ public class MainActivity extends Activity {
                 + "|fatal|killed|signal|spin:|spin report|rootfs-version"
                 + "|checkService\\(SurfaceFlinger|getService\\(SurfaceFlinger",
                 java.util.regex.Pattern.CASE_INSENSITIVE);
+        // P6 fix3: guestlog BootAnimation lines (the actual
+        // error + doCleanup/kill Call) were crowded out by sf:
+        // virt/reply lines in the shared tier-1 quota. Reserve
+        // separate quotas: last 14 guestlog, last 26 other tier1.
+        java.util.regex.Pattern guestPat = java.util.regex.Pattern.compile(
+                "guestlog.*BootAnimation",
+                java.util.regex.Pattern.CASE_INSENSITIVE);
         java.util.ArrayList<Integer> keep = new java.util.ArrayList<Integer>();
-        int t1 = 0;
-        for (int i = hits.size() - 1; i >= 0 && t1 < 36; i--) {
-            if (tier1.matcher(hits.get(i)).find()) { keep.add(i); t1++; }
+        int t1 = 0, g1 = 0;
+        for (int i = hits.size() - 1; i >= 0 && g1 < 14; i--) {
+            if (guestPat.matcher(hits.get(i)).find()) { keep.add(i); g1++; }
+        }
+        for (int i = hits.size() - 1; i >= 0 && t1 < 26; i--) {
+            if (!keep.contains(i) && tier1.matcher(hits.get(i)).find()) {
+                keep.add(i); t1++;
+            }
         }
         int t2 = 0;
         for (int i = hits.size() - 1; i >= 0 && t2 < 10; i--) {

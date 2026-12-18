@@ -95,7 +95,9 @@ int main(int argc, char **argv) {
     if (rc != 0) { printf("FRAME-TEST FAIL createSurface rc=%d\n", rc); return 1; }
     r = (struct reader){ reply.data, reply.size, 0 };
     (void)r_i32(&r); /* exception */
+    int32_t result_marker = r_i32(&r); /* readParcelable marker */
     int32_t result_size = r_i32(&r); /* CreateSurfaceResult size */
+    if (result_marker != 1) return 1;
     uint32_t handle = r_binder_handle(&r);
     int32_t layer_id = r_i32(&r);
     char layer_name[64] = "";

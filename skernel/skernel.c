@@ -3785,43 +3785,50 @@ static void parcel_wr_f32(struct parcel_wr *w, float v) {
     parcel_wr_bytes(w, &v, 4);
 }
 static void sf_write_dynamic_display_info(struct parcel_wr *w) {
-    /* DynamicDisplayInfo 124B: size, modes[1], activeId,
-     * renderFrameRate, colorModes[], activeColorMode,
-     * HdrCapabilities, autoLowLatency, gameContentType,
-     * preferredWideGamutColorMode. DisplayMode 64B: size, id,
-     * Size{12,w,h}, peakRefreshRate, vsyncRate, hdrTypes[],
-     * f32, appVsyncOffset, presentationDeadline, sfVsyncOffset,
-     * group. (Field sequence/count proved against guest libgui
-     * DisplayMode::readFromParcel; an earlier audit summed these
-     * as 120/60, which would make the AIDL reader rewind into
-     * the last fields.) */
-    parcel_wr_i32(w, 124);
+    /* DynamicDisplayInfo as BpSurfaceComposer reads it (guest
+     * libgui disassembly, P6 fix3): Status exception is written
+     * by the caller, then Parcel::readParcelable consumes a
+     * non-null marker (writeParcelable writes i32 1) before
+     * DynamicDisplayInfo::readFromParcel. The same marker
+     * precedes every nested parcelable field: DisplayMode
+     * element, its Size resolution, and HdrCapabilities.
+     * fix2 omitted all three markers and used sizes 124/64:
+     * the reader took 124 as the marker, then size=1 (modes
+     * count) < 4, returned -22; getActiveDisplayMode failed,
+     * bootanimation threadLoop ended and doCleanup called
+     * kill(getpid(),9) -- the exit137 "killer" was itself.
+     * Real sizes: DynamicDisplayInfo 132B, DisplayMode 68B,
+     * Size 12B, HdrCapabilities 20B. Bools are i32 in parcel. */
+    parcel_wr_i32(w, 1); /* readParcelable non-null marker */
+    parcel_wr_i32(w, 132);
     parcel_wr_i32(w, 1); /* supportedDisplayModes count */
     parcel_wr_i32(w, 1); /* element non-null */
-    parcel_wr_i32(w, 64);
+    parcel_wr_i32(w, 68); /* DisplayMode size */
     parcel_wr_i32(w, 0); /* mode id */
-    parcel_wr_i32(w, 12);
+    parcel_wr_i32(w, 1); /* Size non-null marker */
+    parcel_wr_i32(w, 12); /* Size parcelable size */
     parcel_wr_i32(w, SF_DISPLAY_W);
     parcel_wr_i32(w, SF_DISPLAY_H);
-    parcel_wr_f32(w, 60.0f);
-    parcel_wr_f32(w, 60.0f);
-    parcel_wr_i32(w, 0); /* supportedHdrTypes */
+    parcel_wr_f32(w, 60.0f); /* peakRefreshRate */
+    parcel_wr_f32(w, 60.0f); /* vsyncRate */
+    parcel_wr_i32(w, 0); /* supportedHdrTypes count */
     parcel_wr_f32(w, 0.0f);
-    parcel_wr_i64(w, 0);
-    parcel_wr_i64(w, 0);
-    parcel_wr_i64(w, 0);
+    parcel_wr_i64(w, 0); /* appVsyncOffset */
+    parcel_wr_i64(w, 0); /* presentationDeadline */
+    parcel_wr_i64(w, 0); /* sfVsyncOffset */
     parcel_wr_i32(w, 0); /* group */
     parcel_wr_i32(w, 0); /* activeDisplayModeId */
     parcel_wr_f32(w, 60.0f); /* renderFrameRate */
-    parcel_wr_i32(w, 0); /* supportedColorModes */
+    parcel_wr_i32(w, 0); /* supportedColorModes count */
     parcel_wr_i32(w, 0); /* activeColorMode */
+    parcel_wr_i32(w, 1); /* HdrCapabilities non-null marker */
     parcel_wr_i32(w, 20); /* HdrCapabilities size */
-    parcel_wr_i32(w, 0); /* supportedHdrTypes */
-    parcel_wr_f32(w, 0.0f);
-    parcel_wr_f32(w, 0.0f);
-    parcel_wr_f32(w, 0.0f);
-    parcel_wr_i32(w, 0); /* autoLowLatencyModeSupported */
-    parcel_wr_i32(w, 0); /* gameContentTypeSupported */
+    parcel_wr_i32(w, 0); /* supportedHdrTypes count */
+    parcel_wr_f32(w, 0.0f); /* maxLuminance */
+    parcel_wr_f32(w, 0.0f); /* maxAverageLuminance */
+    parcel_wr_f32(w, 0.0f); /* minLuminance */
+    parcel_wr_i32(w, 0); /* autoLowLatencyModeSupported bool */
+    parcel_wr_i32(w, 0); /* gameContentTypeSupported bool */
     parcel_wr_i32(w, 0); /* preferredWideGamutColorMode */
 }
 
@@ -4369,12 +4376,16 @@ static void binder_virt_txn(int nfd, struct bproc *from,
                     v->name, flags,
                     (unsigned long long)handle->id);
             /* CreateSurfaceResult parcelable (real A14 shape,
-             * P6): i32 size, handle binder, i32 layerId,
-             * String16 layerName, i32 transformHint. Size =
-             * 4 + (24+4) + 4 + string16 + 4. */
+             * P6): readParcelable marker, i32 size, handle
+             * binder, i32 layerId, String16 layerName, i32
+             * transformHint. Size = 4 + (24+4) + 4 + string16
+             * + 4. Marker added P6 fix3 (same omission as
+             * DynamicDisplayInfo; Bp reads Status then
+             * readParcelable). */
             {
                 size_t name_bytes =
                     ((strlen(v->name) + 1) * 2 + 3) & ~(size_t)3;
+                parcel_wr_i32(&w, 1); /* non-null marker */
                 parcel_wr_i32(&w, (int32_t)(4 + 28 + 4 + 4 +
                                             name_bytes + 4));
             }
@@ -4970,6 +4981,9 @@ static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
         struct bhandle *h = bhandle_lookup(from, handle);
         struct bnode *node = h ? bnode_by_id(h->node) : NULL;
         if (!node) {
+            fprintf(stderr, "binder: BR_FAILED_REPLY from=%d "
+                    "handle=%u code=%u reason=no-node\n",
+                    from->tgid, handle, tr->code);
             btxn_free(txn);
             uint32_t br = BR_FAILED_REPLY;
             if (cap >= 4) memcpy(out, &br, 4);
@@ -5011,6 +5025,9 @@ static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
         return cap >= 4 ? 4 : 0;
     }
 dead:
+    fprintf(stderr, "binder: BR_DEAD_REPLY from=%d handle=%u "
+            "code=%u domain=%d\n", from->tgid, handle, tr->code,
+            from->domain);
     btxn_free(txn);
     {
         uint32_t br = BR_DEAD_REPLY;
@@ -5114,6 +5131,7 @@ static void binder_ref_change(int nfd, struct bproc *from, uint32_t handle,
 /* Process death (or binder fd close): nodes die, death recipients
  * notified, in-flight senders get BR_DEAD_REPLY, ctx mgr released. */
 static void binder_proc_died(int nfd, pid_t tgid) {
+    fprintf(stderr, "binder: proc-died tgid=%d\n", tgid);
     for (int d = 0; d < 3; d++)
         if (g_ctx_mgr[d] == tgid) {
             fprintf(g_log, "  binder: context manager %d (domain %d) "
@@ -5166,6 +5184,9 @@ static void binder_proc_died(int nfd, pid_t tgid) {
                 bproc_queue_cmd(p, buf, sizeof(buf));
                 fprintf(g_log, "  binder: BR_DEAD_BINDER -> %d\n",
                         p->tgid);
+                fprintf(stderr, "binder: BR_DEAD_BINDER -> %d "
+                        "node=%lld owner=%d reason=owner-died\n",
+                        p->tgid, (long long)node->id, tgid);
                 binder_try_deliver(nfd, p);
             }
         }
@@ -5437,6 +5458,12 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
             struct bhandle *h = bhandle_lookup(p, pc.handle);
             struct bnode *node = h ? bnode_by_id(h->node) : NULL;
             if (bc == BC_REQUEST_DEATH_NOTIFICATION) {
+                fprintf(stderr, "binder: death-req from=%d domain=%d "
+                        "handle=%u node=%lld owner=%d virt=%d alive=%d\n",
+                        p->tgid, p->domain, pc.handle,
+                        node ? (long long)node->id : -1LL,
+                        node ? node->owner : -1,
+                        node ? node->virt : -1, node ? node->alive : 0);
                 if (node) {
                     struct bdeath *dr = calloc(1, sizeof(*dr));
                     dr->node = node->id;
@@ -5444,6 +5471,9 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
                     dr->next = p->deaths;
                     p->deaths = dr;
                     if (!node->alive) {
+                        fprintf(stderr, "binder: BR_DEAD_BINDER -> %d "
+                                "node=%lld reason=already-dead\n",
+                                p->tgid, (long long)node->id);
                         unsigned char buf[12];
                         uint32_t br = BR_DEAD_BINDER;
                         memcpy(buf, &br, 4);
