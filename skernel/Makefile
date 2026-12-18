@@ -39,3 +39,22 @@ skernel-musl: skernel.c
 	clang --target=aarch64-linux-musl --sysroot=$(MUSL_SYSROOT) \
 	    -B$(MUSL_GCCLIB) -L$(MUSL_GCCLIB) -fuse-ld=lld \
 	    $(CFLAGS) -static-pie -o $@ $<
+
+# Guest test binaries must also be musl for app domain: binder_test
+# was glibc static and died SIGSYS mid-test in the P4a APK (leaving
+# test.echo registered), even though it passed via adb shell.
+binder_test-musl: binder_test.c
+	clang --target=aarch64-linux-musl --sysroot=$(MUSL_SYSROOT) \
+	    -B$(MUSL_GCCLIB) -L$(MUSL_GCCLIB) -fuse-ld=lld \
+	    -O2 -Wall -Wextra -std=c11 -fno-stack-protector \
+	    -static-pie -pthread -o $@ $<
+
+frame_test-musl: frame_test.c binder_test.c
+	clang --target=aarch64-linux-musl --sysroot=$(MUSL_SYSROOT) \
+	    -B$(MUSL_GCCLIB) -L$(MUSL_GCCLIB) -fuse-ld=lld \
+	    -O2 -Wall -Wextra -std=c11 -fno-stack-protector \
+	    -static-pie -pthread -o $@ frame_test.c
+
+frame_test: frame_test.c binder_test.c
+	$(CC) -O2 -Wall -Wextra -std=c11 -fno-stack-protector \
+	    -static-pie -pthread -o $@ frame_test.c

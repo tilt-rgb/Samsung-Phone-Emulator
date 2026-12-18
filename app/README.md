@@ -8,7 +8,7 @@ from `nativeLibraryDir` (`libskernel.so`, extractNativeLibs) running
 `/system/bin/p3-test`. Output streams to the UI and logcat tag `P4A`.
 Success marker: `P4A-RESULT PASS (Found 1 manager in app domain)`.
 
-Guest files (`rootfs-p3.tar.gz`) are bundled into the APK at build
+Guest files (`rootfs-p4.tar.gz`) are bundled into the APK at build
 time from a local path only — never committed to this repo.
 
 ## Build (manual, no gradle)
@@ -22,7 +22,7 @@ JAVA_HOME=/path/jdk17 \
 BUILD_TOOLS=/path/build-tools \
 ANDROID_JAR=/path/android.jar \
 SKERNEL_BIN=/path/skernel-aarch64 \
-ROOTFS_TGZ=/path/rootfs-p3.tar.gz \
+ROOTFS_TGZ=/path/rootfs-p4.tar.gz \
 OUT_APK=/path/skernel-p4a.apk \
 ./build.sh
 ```
@@ -49,3 +49,10 @@ process (hello, set_robust_list, rseq, memfd_exec, pidfd_getfd,
 process_vm_*, seccomp_notify, ...) with a SIGSYS handler reporting
 si_syscall (exit 42); skernel is built with musl (startup only calls
 set_tid_address). See skernel/Makefile skernel-musl target.
+
+P4b: after p3-test the app runs `/system/bin/p4-test`
+(hwservicemanager hwbinder claim check + frame_test guest client).
+Supervisor composites queued guest buffers to `filesDir/frame.bin`;
+the app polls it and blits to the SurfaceView. Markers:
+`P4A-RESULT PASS`, `P4B first guest frame`, `P4B-RESULT PASS`.
+See docs/P4B_NOTES.md.

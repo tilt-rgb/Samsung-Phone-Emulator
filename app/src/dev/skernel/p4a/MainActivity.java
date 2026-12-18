@@ -5,6 +5,12 @@ import android.content.pm.ApplicationInfo;
 import android.os.Bundle;
 import android.os.Process;
 import android.util.Log;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -33,7 +39,9 @@ public class MainActivity extends Activity {
     private static final String TAG = "P4A";
     private TextView out;
     private ScrollView scroll;
+    private SurfaceView surface;
     private volatile boolean running = false;
+    private volatile int lastFrameSeq = -1;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -41,11 +49,18 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         Button run = new Button(this);
-        run.setText("Run P4a test again");
+        run.setText("Run P4 test again");
         run.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { startTest(); }
         });
         root.addView(run);
+        // P4b: guest-drawn frame lands here. Supervisor composites
+        // queued guest buffers to filesDir/frame.bin; a poller
+        // thread blits it to this SurfaceView (software present;
+        // AHardwareBuffer zero-copy is P4c).
+        surface = new SurfaceView(this);
+        root.addView(surface, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 900));
         scroll = new ScrollView(this);
         out = new TextView(this);
         out.setTextSize(11);
@@ -108,9 +123,10 @@ public class MainActivity extends Activity {
 
         log("P4A-STEP extract rootfs");
         deleteRec(rootfs);
-        extractTarGz(getAssets().open("rootfs-p3.tar.gz"), files);
+        extractTarGz(getAssets().open("rootfs-p4.tar.gz"), files);
         File p3test = new File(rootfs, "system/bin/p3-test");
-        log("P4A extract done p3-test exists=" + p3test.exists());
+        log("P4A extract done p3-test exists=" + p3test.exists()
+                + " p4-test exists=" + new File(rootfs, "system/bin/p4-test").exists());
 
         File probe = new File(ai.nativeLibraryDir, "libprobe.so");
         log("P4A-STEP probe exec " + probe.getAbsolutePath()
@@ -134,22 +150,108 @@ public class MainActivity extends Activity {
         File logFile = new File(files, "p4a.log");
         log("P4A-STEP skernel exec " + skernel.getAbsolutePath()
                 + " exists=" + skernel.exists() + " canExecute=" + skernel.canExecute());
+        File frameFile = new File(files, "frame.bin");
+        frameFile.delete();
+        startFramePoller(frameFile);
         String[] cmd = new String[]{
                 skernel.getAbsolutePath(),
                 "--log", logFile.getAbsolutePath(),
                 "--timeout", "60",
+                "--frame-file", frameFile.getAbsolutePath(),
                 rootfs.getAbsolutePath(),
                 "/system/bin/sh", "/system/bin/p3-test"};
         StringBuilder captured = new StringBuilder();
         int rc = runProcess(cmd, files, 120, captured);
         log("P4A skernel exit=" + rc);
         String s = captured.toString();
-        boolean pass = s.contains("Found 1 services")
+        boolean p3pass = s.contains("Found 1 services")
                 && s.contains("manager:")
-                && s.contains("Service manager: found");
-        log(pass ? "P4A-RESULT PASS (Found 1 manager in app domain)"
+                && s.contains("Service manager: found")
+                && s.contains("BINDER_TEST PASSED");
+        log(p3pass ? "P4A-RESULT PASS (Found 1 manager in app domain)"
                  : "P4A-RESULT FAIL (see output above; log=" + logFile + ")");
+        // P4b: hwservicemanager claim + first guest-drawn frame.
+        File log4 = new File(files, "p4b.log");
+        String[] cmd4 = new String[]{
+                skernel.getAbsolutePath(),
+                "--log", log4.getAbsolutePath(),
+                "--timeout", "60",
+                "--frame-file", frameFile.getAbsolutePath(),
+                rootfs.getAbsolutePath(),
+                "/system/bin/sh", "/system/bin/p4-test"};
+        StringBuilder captured4 = new StringBuilder();
+        int rc4 = runProcess(cmd4, files, 120, captured4);
+        log("P4B skernel exit=" + rc4);
+        String s4 = captured4.toString();
+        boolean p4pass = s4.contains("FRAME-TEST PASS")
+                && lastFrameSeq > 0;
+        log(p4pass ? "P4B-RESULT PASS (guest frame on SurfaceView, seq="
+                        + lastFrameSeq + ")"
+                   : "P4B-RESULT FAIL (see output above; log=" + log4
+                        + " frameSeq=" + lastFrameSeq + ")");
         log("P4A hint: adb logcat -s P4A ; avc denials: adb logcat | grep -i avc");
+    }
+
+    /** Poll supervisor frame file (SKFR header + RGBA) and blit. */
+    private void startFramePoller(final File frameFile) {
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                Paint paint = new Paint();
+                paint.setFilterBitmap(true);
+                while (true) {
+                    try {
+                        Thread.sleep(33);
+                        if (!frameFile.exists()) continue;
+                        byte[] d = Files.readAllBytes(frameFile.toPath());
+                        if (d.length < 20) continue;
+                        java.nio.ByteBuffer bb =
+                                java.nio.ByteBuffer.wrap(d)
+                                        .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                        int magic = bb.getInt(0);
+                        int w = bb.getInt(4), h = bb.getInt(8);
+                        int seq = bb.getInt(16);
+                        if (magic != 0x534b4652 || w <= 0 || h <= 0
+                                || w > 4096 || h > 4096
+                                || d.length < 20 + w * h * 4
+                                || seq == lastFrameSeq) continue;
+                        int[] px = new int[w * h];
+                        for (int i = 0; i < px.length; i++) {
+                            int v = bb.getInt(20 + i * 4); // ABGR
+                            px[i] = (v & 0xff00ff00)
+                                    | ((v & 0xff) << 16)
+                                    | ((v >> 16) & 0xff); // -> ARGB
+                        }
+                        Bitmap bmp = Bitmap.createBitmap(px, w, h,
+                                Bitmap.Config.ARGB_8888);
+                        SurfaceHolder holder = surface.getHolder();
+                        Canvas c = holder.lockCanvas();
+                        if (c == null) continue;
+                        try {
+                            c.drawColor(0xff000000);
+                            int cw = c.getWidth(), ch = c.getHeight();
+                            float scale = Math.min((float) cw / w,
+                                                   (float) ch / h);
+                            int dw = (int) (w * scale);
+                            int dh = (int) (h * scale);
+                            Rect dst = new Rect((cw - dw) / 2,
+                                    (ch - dh) / 2, (cw + dw) / 2,
+                                    (ch + dh) / 2);
+                            c.drawBitmap(bmp, null, dst, paint);
+                        } finally {
+                            holder.unlockCanvasAndPost(c);
+                        }
+                        if (lastFrameSeq < 0)
+                            log("P4B first guest frame seq=" + seq
+                                    + " " + w + "x" + h);
+                        lastFrameSeq = seq;
+                    } catch (Throwable ignored) {
+                        // partial write / surface not ready: retry
+                    }
+                }
+            }
+        }, "frame-poller");
+        t.setDaemon(true);
+        t.start();
     }
 
     private int runProcess(String[] cmd, File cwd, int timeoutSec) throws Exception {

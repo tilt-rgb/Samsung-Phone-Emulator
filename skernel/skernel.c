@@ -120,6 +120,9 @@ static FILE *g_log;
 static int g_timeout_sec = 30; /* watchdog; 0 disables */
 static int g_no_seccomp = 0;
 static int g_uid = 0, g_gid = 0; /* fake guest identity */
+static const char *g_frame_file; /* P4b: host frame sink (RGBA file) */
+static int g_linger_sec = 5; /* kill leftover tracees this long after
+                                initial guest exits; 0 = wait forever */
 static struct shared_page *g_shared;
 static volatile int g_in_handler = 0; /* guest process only */
 int g_pre_filter = 0; /* initial load, before filter exists */
@@ -2318,6 +2321,8 @@ struct bnode {
     uint64_t ptr, cookie;
     int alive;
     int want_secctx;
+    int virt; /* 0 = guest node; else supervisor virtual service kind
+                 (VIRT_* below, P4b SurfaceFlinger subset) */
     int strong_total, weak_total;
     struct bnode *next;
 };
@@ -2349,6 +2354,13 @@ struct btxn {
     char secctx[64]; /* sender SELinux context for SEC_CTX delivery */
     int pre_transformed; /* supervisor parcel: objects already in
                             receiver terms, do not translate */
+    /* Supervisor parcels carrying fds (P4b gralloc memfd): fd
+     * objects in data have placeholder fd numbers; at delivery
+     * install_fds[i] is ADDFD'ed into the receiver and patched
+     * into the object at install_fd_offsets[i]. */
+    int install_fds[4];
+    size_t install_fd_offsets[4];
+    int n_install_fds;
     struct btxn *next;
 };
 struct bcmd {
@@ -2847,6 +2859,21 @@ static size_t binder_build_txn_cmd(int nfd, struct bwaiter *w,
     if (need > cap) return 0;
     if (!txn->pre_transformed)
         binder_transform_parcel(nfd, w, to, txn);
+    /* Supervisor parcel fd objects (P4b gralloc): install the
+     * supervisor fd into the receiver via its pending notify and
+     * patch the placeholder fd number in the parcel copy. */
+    for (int i = 0; i < txn->n_install_fds; i++) {
+        size_t off = txn->install_fd_offsets[i];
+        if (off + sizeof(struct binder_fd_object) > txn->data_size)
+            continue;
+        int gfd = install_fd_into(nfd, &w->req, txn->install_fds[i],
+                                  0, 0);
+        struct binder_fd_object *o =
+            (struct binder_fd_object *)(txn->data + off);
+        o->fd = gfd >= 0 ? (uint32_t)gfd : (uint32_t)-1;
+        fprintf(g_log, "  binder: supervisor fd %d -> %d (%d)\n",
+                txn->install_fds[i], gfd, to->tgid);
+    }
     const char *ctxstr = txn->secctx[0] ? txn->secctx
                                         : FAKE_SELINUX_CONTEXT;
     size_t ctxlen = strlen(ctxstr) + 1;
@@ -3074,6 +3101,42 @@ static void parcel_wr_binder(struct parcel_wr *w, struct bnode *node,
     /* trailing stability word (finishFlattenBinder): SYSTEM=12,
      * 0 only for null; readers reject UNDECLARED non-null */
     parcel_wr_i32(w, node ? 12 : 0);
+}
+
+static void parcel_wr_i64(struct parcel_wr *w, int64_t v) {
+    parcel_wr_bytes(w, &v, 8);
+}
+static void parcel_wr_string8(struct parcel_wr *w, const char *s) {
+    size_t len = strlen(s);
+    parcel_wr_i32(w, (int32_t)len);
+    size_t bytes = (len + 1 + 3) & ~(size_t)3;
+    unsigned char *tmp = calloc(1, bytes);
+    memcpy(tmp, s, len);
+    parcel_wr_bytes(w, tmp, bytes);
+    free(tmp);
+}
+static int parcel_rd_string8(struct parcel_rd *r, char *out, size_t cap) {
+    int32_t len = parcel_rd_i32(r);
+    if (len < 0) { out[0] = 0; return -1; }
+    size_t bytes = ((size_t)len + 1 + 3) & ~(size_t)3;
+    if (r->pos + bytes > r->size) return -1;
+    size_t n = (size_t)len < cap - 1 ? (size_t)len : cap - 1;
+    memcpy(out, r->data + r->pos, n);
+    out[n] = 0;
+    r->pos += bytes;
+    return 0;
+}
+/* BINDER_TYPE_FD object; the fd number is a placeholder patched at
+ * delivery from txn->install_fds (see binder_build_txn_cmd). The
+ * parcel_wr must be the reply parcel of a supervisor txn whose
+ * install list the caller fills in parallel. */
+static void parcel_wr_fd(struct parcel_wr *w, int install_idx) {
+    struct binder_fd_object o;
+    memset(&o, 0, sizeof(o));
+    o.type = BINDER_TYPE_FD;
+    o.fd = 0x534b0000U + (uint32_t)install_idx;
+    if (w->noffsets < 8) w->offsets[w->noffsets++] = w->size;
+    parcel_wr_bytes(w, &o, sizeof(o));
 }
 
 static struct bservice *bservice_find(const char *name) {
@@ -3309,6 +3372,415 @@ static void binder_registry_txn(int nfd, struct bproc *from,
     bproc_queue_txn(from, reply);
 }
 
+/* --- P4b: supervisor ISurfaceComposer subset + fake gralloc ----- */
+/* Guest-visible graphics services implemented in the supervisor
+ * (docs/P4_DESIGN.md option 1). Transaction codes/descriptors and
+ * parcel field order follow A14 libgui where that is established:
+ *  - ISurfaceComposer (android.ui.ISurfaceComposer, AIDL):
+ *    bootFinished=FIRST+0, createDisplayEventConnection=+1,
+ *    createConnection=+2, createDisplay=+3, destroyDisplay=+4,
+ *    getPhysicalDisplayIds=+5, getPhysicalDisplayToken=+6
+ *    (v34 generated BnSurfaceComposer.h). setTransactionState is
+ *    NOT in the AIDL list; it keeps a legacy tag after the AIDL
+ *    range in BnSurfaceComposer::ISurfaceComposerTag -- we accept
+ *    and log it (see VIRT_SF_SET_TRANSACTION_STATE) but do not yet
+ *    parse LayerState; that is the BLAST step.
+ *  - ISurfaceComposerClient (android.gui.ISurfaceComposerClient,
+ *    AIDL): createSurface=FIRST+0 (name, flags, parent, metadata),
+ *    clearLayerFrameStats=+1, getLayerFrameStats=+2,
+ *    mirrorSurface=+3, mirrorDisplay=+4, getSchedulingPolicy=+5.
+ *    DIVERGENCE: A14 CreateSurfaceResult is {handle, layerId,
+ *    layerName, transformHint} and buffers arrive later via BLAST
+ *    setBuffer transactions. Our reply appends the
+ *    IGraphicBufferProducer binder after handle (pre-BLAST shape)
+ *    so a raw client can dequeue/queue directly; real libgui will
+ *    need the BLAST path. Documented in docs/P4B_NOTES.md.
+ *  - IGraphicBufferProducer (android.gui.IGraphicBufferProducer,
+ *    hand-written Bp/Bn): requestBuffer=FIRST+0, dequeueBuffer=+1,
+ *    detachBuffer=+2, detachNextBuffer=+3, attachBuffer=+4,
+ *    queueBuffer=+5, cancelBuffer=+6, query=+7, connect=+8,
+ *    disconnect=+9, setSidebandStream=+10, allocateBuffers=+11,
+ *    allowAllocation=+12, setGenerationNumber=+13,
+ *    getConsumerName=+14, setMaxDequeuedBufferCount=+15,
+ *    setAsyncMode=+16, getNextFrameNumber=+17,
+ *    setSharedBufferMode=+18, setAutoRefresh=+19,
+ *    setDequeueTimeout=+20, getLastQueuedBuffer=+21,
+ *    getUniqueId=+22. dequeue args (w,h,format,usage) and replies
+ *    (slot, fence-nonnull[,fence], status); requestBuffer reply
+ *    (nonnull, GraphicBuffer flattenable, status); connect/
+ *    queueBuffer reply (QueueBufferOutput flattenable, status)
+ *    follow BpGraphicBufferProducer.
+ *  - GraphicBuffer flattenable: Parcel writes i32 flattenedLen,
+ *    i32 fdCount, payload, then fd objects. Payload GB01 words:
+ *    [0]='GB01' [1]=w [2]=h [3]=stride [4]=format [5]=layerCount
+ *    [6]=usage-lo [7]=id-hi [8]=id-lo [9]=generation
+ *    [10]=numFds [11]=numInts [12]=usage-hi, then handle ints.
+ *    Our handle: 1 fd (memfd, RGBA8888 linear) + 2 ints
+ *    {'SKGB', slot}. A real libgui client unflatten()s via the
+ *    guest gralloc mapper importBuffer, which cannot work in the
+ *    sandbox yet -- the raw client parses GB01 itself and mmaps
+ *    the memfd. Fake-gralloc mapper substitution is the next step.
+ *  - QueueBufferOutput flattenable payload: u32 width, height,
+ *    transformHint, numPendingBuffers, u64 nextFrameNumber,
+ *    bool bufferReplaced, u32 maxBufferCount, i32 result,
+ *    FrameEventHistoryDelta (empty: i32 0 count... we write the
+ *    minFlattenedSize fields + 4 zero words; raw client parses
+ *    the documented prefix only).
+ * Buffers: memfd RGBA8888, stride=w. On queueBuffer the
+ * supervisor composites (single layer: copy) into --frame-file
+ * as: u32 magic 'SKFR', u32 w, u32 h, u32 stride_px, u32 seq,
+ * then RGBA bytes. The host app polls that file and blits to its
+ * SurfaceView. AHardwareBuffer zero-copy present is P4c. */
+#define VIRT_SF 1
+#define VIRT_SF_CLIENT 2
+#define VIRT_GBP 3
+#define VIRT_DISPLAY 4
+#define VIRT_HANDLE 5
+#define VIRT_SF_SET_TRANSACTION_STATE 1000 /* legacy tag, TBD exact */
+
+struct vsurf_slot {
+    int memfd;
+    void *map;
+    size_t size;
+    int state; /* 0 free, 1 dequeued, 2 queued */
+};
+struct vsurf {
+    uint64_t producer_node, handle_node;
+    char name[64];
+    uint32_t w, h, format;
+    struct vsurf_slot slots[4];
+    uint64_t frames;
+    struct vsurf *next;
+};
+static struct vsurf *g_vsurfs;
+static uint64_t g_virt_seq = 1;
+static uint32_t g_frame_seq;
+
+static struct bnode *virt_node_new(int kind) {
+    uint64_t id = g_virt_seq++;
+    struct bnode *n = bnode_get(0, 0, 0x534b000000ULL + id,
+                                 0x534b000000ULL + id,
+                                 FLAT_BINDER_FLAG_ACCEPTS_FDS);
+    n->virt = kind;
+    return n;
+}
+static struct vsurf *vsurf_by_producer(uint64_t node) {
+    for (struct vsurf *v = g_vsurfs; v; v = v->next)
+        if (v->producer_node == node) return v;
+    return NULL;
+}
+/* Pre-register SurfaceFlinger in the supervisor registry. When the
+ * real servicemanager claims handle 0, get/checkService(
+ * "SurfaceFlinger") is still answered here (see binder_route_txn)
+ * because the virtual service cannot register itself with the
+ * guest servicemanager. */
+static void virt_sf_init(void) {
+    struct bnode *sf = virt_node_new(VIRT_SF);
+    struct bservice *s = calloc(1, sizeof(*s));
+    snprintf(s->name, sizeof(s->name), "SurfaceFlinger");
+    s->node = sf->id;
+    s->next = g_bservices;
+    g_bservices = s;
+    fprintf(g_log, "  binder: virtual SurfaceFlinger registered "
+            "(supervisor ISurfaceComposer subset, P4b)\n");
+}
+
+static void virt_write_frame(struct vsurf *v, struct vsurf_slot *slot) {
+    if (!g_frame_file || !slot->map) return;
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", g_frame_file);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+        fprintf(g_log, "  sf: frame file %s: %s\n", tmp,
+                strerror(errno));
+        return;
+    }
+    uint32_t hdr[5] = { 0x534b4652U /*'SKFR'*/, v->w, v->h, v->w,
+                        ++g_frame_seq };
+    fwrite(hdr, 4, 5, f);
+    fwrite(slot->map, 1, (size_t)v->w * v->h * 4, f);
+    fclose(f);
+    rename(tmp, g_frame_file);
+    fprintf(g_log, "  sf: frame #%u %ux%u from surface '%s' -> %s\n",
+            g_frame_seq, v->w, v->h, v->name, g_frame_file);
+}
+
+static void parcel_wr_queue_output(struct parcel_wr *w, struct vsurf *v,
+                                   uint32_t pending) {
+    /* Flattenable: i32 len, i32 fdCount, payload. */
+    parcel_wr_i32(w, 40);
+    parcel_wr_i32(w, 0);
+    parcel_wr_i32(w, (int32_t)v->w);
+    parcel_wr_i32(w, (int32_t)v->h);
+    parcel_wr_i32(w, 0); /* transformHint */
+    parcel_wr_i32(w, (int32_t)pending);
+    parcel_wr_i64(w, (int64_t)(v->frames + 1)); /* nextFrameNumber */
+    parcel_wr_i32(w, 0); /* bufferReplaced (bool, padded) */
+    parcel_wr_i32(w, 4); /* maxBufferCount */
+    parcel_wr_i32(w, 0); /* result */
+    parcel_wr_i32(w, 0); /* frameTimestamps: empty delta */
+}
+
+/* Answer a transaction to a supervisor virtual node. Builds the
+ * reply parcel (exception header first, AIDL style; IGBP replies
+ * carry status as last i32 per BpGraphicBufferProducer, with no
+ * exception header -- see per-case code). */
+static void binder_virt_txn(struct bproc *from, struct bnode *node,
+                            struct btxn *txn) {
+    struct parcel_rd r = { txn->data, txn->data_size, 0 };
+    (void)parcel_rd_i32(&r); (void)parcel_rd_i32(&r);
+    (void)parcel_rd_i32(&r);
+    char iface[128] = "";
+    parcel_rd_string16(&r, iface, sizeof(iface));
+    struct parcel_wr w = { 0 };
+    int install_fds[4] = { -1, -1, -1, -1 };
+    size_t install_offs[4] = { 0, 0, 0, 0 };
+    int n_install = 0;
+    fprintf(g_log, "  sf: virt kind=%d code=%u iface=%s from %d\n",
+            node->virt, txn->code, iface, from->tgid);
+    if (txn->code == PING_TRANSACTION) {
+        /* empty reply */
+    } else if (txn->code == INTERFACE_TRANSACTION) {
+        parcel_wr_string16(&w,
+            node->virt == VIRT_SF ? "android.ui.ISurfaceComposer" :
+            node->virt == VIRT_SF_CLIENT ?
+                "android.gui.ISurfaceComposerClient" :
+            node->virt == VIRT_GBP ?
+                "android.gui.IGraphicBufferProducer" :
+                "android.os.IBinder");
+    } else if (node->virt == VIRT_SF) {
+        parcel_wr_i32(&w, 0); /* exception: none */
+        switch (txn->code) {
+        case 1: /* bootFinished */
+            break;
+        case 2: /* createDisplayEventConnection(vsync,event,handle) */
+            parcel_wr_binder(&w, NULL, from);
+            break;
+        case 3: /* createConnection -> ISurfaceComposerClient */
+            parcel_wr_binder(&w, virt_node_new(VIRT_SF_CLIENT), from);
+            break;
+        case 4: /* createDisplay(name,secure,refreshRate) */
+            parcel_wr_binder(&w, virt_node_new(VIRT_DISPLAY), from);
+            break;
+        case 5: /* destroyDisplay */
+            break;
+        case 6: /* getPhysicalDisplayIds -> long[] {1} */
+            parcel_wr_i32(&w, 1);
+            parcel_wr_i64(&w, 1);
+            break;
+        case 7: /* getPhysicalDisplayToken(id) */
+            parcel_wr_binder(&w, virt_node_new(VIRT_DISPLAY), from);
+            break;
+        case VIRT_SF_SET_TRANSACTION_STATE:
+            fprintf(g_log, "  sf: setTransactionState accepted, "
+                    "LayerState not parsed yet (BLAST step)\n");
+            break;
+        default:
+            fprintf(g_log, "  sf: ISurfaceComposer code %u "
+                    "unhandled, empty ok reply\n", txn->code);
+            break;
+        }
+    } else if (node->virt == VIRT_SF_CLIENT) {
+        parcel_wr_i32(&w, 0); /* exception: none */
+        if (txn->code == 1) {
+            /* createSurface(name, flags, parent, metadata) */
+            char name[64] = "";
+            parcel_rd_string8(&r, name, sizeof(name));
+            int32_t flags = parcel_rd_i32(&r);
+            struct vsurf *v = calloc(1, sizeof(*v));
+            snprintf(v->name, sizeof(v->name), "%s",
+                     name[0] ? name : "skernel-surface");
+            v->w = 720; v->h = 1280; v->format = 1; /* RGBA_8888 */
+            struct bnode *handle = virt_node_new(VIRT_HANDLE);
+            struct bnode *gbp = virt_node_new(VIRT_GBP);
+            v->handle_node = handle->id;
+            v->producer_node = gbp->id;
+            for (int i = 0; i < 4; i++) v->slots[i].memfd = -1;
+            v->next = g_vsurfs;
+            g_vsurfs = v;
+            fprintf(g_log, "  sf: createSurface('%s', flags=%d) -> "
+                    "handle+gbp (default %ux%u, dequeue may resize)\n",
+                    v->name, flags, v->w, v->h);
+            /* CreateSurfaceResult subset: handle, gbp (divergence,
+             * see header), layerId, layerName, transformHint */
+            parcel_wr_binder(&w, handle, from);
+            parcel_wr_binder(&w, gbp, from);
+            parcel_wr_i32(&w, (int32_t)handle->id);
+            parcel_wr_string8(&w, v->name);
+            parcel_wr_i32(&w, 0);
+        } else {
+            fprintf(g_log, "  sf: ISurfaceComposerClient code %u "
+                    "unhandled, empty ok reply\n", txn->code);
+        }
+    } else if (node->virt == VIRT_GBP) {
+        struct vsurf *v = vsurf_by_producer(node->id);
+        if (!v) { parcel_wr_i32(&w, -22); goto reply; }
+        switch (txn->code) {
+        case 1: { /* requestBuffer(slot) */
+            int32_t slot = parcel_rd_i32(&r);
+            if (slot < 0 || slot >= 4 || v->slots[slot].memfd < 0) {
+                parcel_wr_i32(&w, 0); /* nonNull=false */
+                parcel_wr_i32(&w, 0);
+                break;
+            }
+            parcel_wr_i32(&w, 1); /* nonNull */
+            /* GraphicBuffer flattenable */
+            parcel_wr_i32(&w, 13 * 4 + 2 * 4); /* flattened len */
+            parcel_wr_i32(&w, 1); /* fdCount */
+            int32_t gb[15] = {
+                0x47423031 /*'GB01'*/, (int32_t)v->w, (int32_t)v->h,
+                (int32_t)v->w /*stride*/, (int32_t)v->format,
+                1 /*layerCount*/, 0x33 /*usage SW read|write*/,
+                0, (int32_t)(0x534b0000U + (uint32_t)slot),
+                0 /*generation*/, 1 /*numFds*/, 2 /*numInts*/,
+                0 /*usage hi*/, 0x534b4742 /*'SKGB'*/, slot };
+            parcel_wr_bytes(&w, gb, sizeof(gb));
+            install_offs[n_install] = w.size;
+            install_fds[n_install] = v->slots[slot].memfd;
+            parcel_wr_fd(&w, n_install);
+            n_install++;
+            parcel_wr_i32(&w, 0); /* status */
+            break;
+        }
+        case 2: { /* dequeueBuffer(w,h,format,usage) */
+            uint32_t bw = (uint32_t)parcel_rd_i32(&r);
+            uint32_t bh = (uint32_t)parcel_rd_i32(&r);
+            int32_t fmt = parcel_rd_i32(&r);
+            (void)parcel_rd_i32(&r); /* usage */
+            if (bw && bh && bw <= 4096 && bh <= 4096) {
+                v->w = bw; v->h = bh;
+                if (fmt) v->format = (uint32_t)fmt;
+            }
+            int slot = -1;
+            for (int i = 0; i < 4; i++)
+                if (v->slots[i].state == 0) { slot = i; break; }
+            if (slot < 0) { /* all queued/dequeued: recycle oldest */
+                slot = 0;
+            }
+            struct vsurf_slot *sl = &v->slots[slot];
+            size_t need = (size_t)v->w * v->h * 4;
+            if (sl->memfd < 0 || sl->size != need) {
+                if (sl->map) munmap(sl->map, sl->size);
+                if (sl->memfd >= 0) close(sl->memfd);
+                sl->memfd = memfd_create("skernel-gralloc",
+                                         MFD_CLOEXEC);
+                if (sl->memfd < 0 || ftruncate(sl->memfd, need) < 0) {
+                    parcel_wr_i32(&w, -1);
+                    parcel_wr_i32(&w, 0);
+                    parcel_wr_i32(&w, -12);
+                    break;
+                }
+                sl->size = need;
+                sl->map = mmap(NULL, need, PROT_READ | PROT_WRITE,
+                               MAP_SHARED, sl->memfd, 0);
+                if (sl->map == MAP_FAILED) sl->map = NULL;
+            }
+            sl->state = 1;
+            fprintf(g_log, "  sf: dequeueBuffer %ux%u fmt=%d -> "
+                    "slot %d (memfd)\n", v->w, v->h, fmt, slot);
+            parcel_wr_i32(&w, slot);
+            parcel_wr_i32(&w, 0); /* fence nonNull=false */
+            parcel_wr_i32(&w, 0); /* status; BUFFER_NEEDS_REALLOCATION
+                                     bit not set: client must
+                                     requestBuffer when slot new --
+                                     raw client always does */
+            break;
+        }
+        case 6: { /* queueBuffer(slot, QueueBufferInput) */
+            int32_t slot = parcel_rd_i32(&r);
+            if (slot >= 0 && slot < 4 && v->slots[slot].memfd >= 0) {
+                v->slots[slot].state = 2;
+                v->frames++;
+                virt_write_frame(v, &v->slots[slot]);
+                /* single-layer compositor: buffer is free again
+                 * immediately after present (no vsync queue yet) */
+                v->slots[slot].state = 0;
+            }
+            parcel_wr_queue_output(&w, v, 0);
+            parcel_wr_i32(&w, 0); /* status */
+            break;
+        }
+        case 7: /* cancelBuffer(slot, fence) */
+            parcel_wr_i32(&w, 0);
+            break;
+        case 8: { /* query(what) */
+            int32_t what = parcel_rd_i32(&r);
+            int32_t val = 0;
+            /* NATIVE_WINDOW_WIDTH=1 HEIGHT=2 FORMAT=3
+             * MIN_UNDEQUEUED_BUFFERS=4 QUEUES_TO_WINDOW_COMPOSER=5
+             * CONSUMER_RUNNING_BEHIND=6 DEFAULT_WIDTH=7
+             * DEFAULT_HEIGHT=8 TRANSFORM_HINT=9 */
+            if (what == 1 || what == 7) val = (int32_t)v->w;
+            else if (what == 2 || what == 8) val = (int32_t)v->h;
+            else if (what == 3) val = (int32_t)v->format;
+            else if (what == 5) val = 1;
+            parcel_wr_i32(&w, val);
+            parcel_wr_i32(&w, 0);
+            break;
+        }
+        case 9: /* connect(listener?, api, controlledByApp) */
+            parcel_wr_queue_output(&w, v, 0);
+            parcel_wr_i32(&w, 0);
+            break;
+        case 10: /* disconnect(api) */
+        case 12: /* allocateBuffers: no-op, dequeue allocates */
+        case 13: /* allowAllocation */
+        case 14: /* setGenerationNumber */
+        case 16: /* setMaxDequeuedBufferCount */
+        case 17: /* setAsyncMode */
+        case 19: /* setSharedBufferMode */
+        case 20: /* setAutoRefresh */
+        case 21: /* setDequeueTimeout */
+            parcel_wr_i32(&w, 0);
+            break;
+        case 15: /* getConsumerName -> String8 */
+            parcel_wr_string8(&w, v->name);
+            parcel_wr_i32(&w, 0);
+            break;
+        case 18: /* getNextFrameNumber */
+            parcel_wr_i64(&w, (int64_t)(v->frames + 1));
+            parcel_wr_i32(&w, 0);
+            break;
+        case 23: /* getUniqueId */
+            parcel_wr_i32(&w, 0); /* actualResult first (Bp) */
+            parcel_wr_i64(&w, (int64_t)node->id);
+            break;
+        default:
+            fprintf(g_log, "  sf: IGBP code %u unhandled, ok reply\n",
+                    txn->code);
+            parcel_wr_i32(&w, 0);
+            break;
+        }
+    } else {
+        parcel_wr_i32(&w, 0);
+    }
+reply:
+    if (txn->flags & TF_ONE_WAY) {
+        free(w.data);
+        return;
+    }
+    struct btxn *reply = calloc(1, sizeof(*reply));
+    reply->id = g_next_txn_id++;
+    reply->domain = 0;
+    reply->from_tgid = 0;
+    reply->to_tgid = from->tgid;
+    reply->to_tid = txn->from_tid;
+    reply->code = txn->code;
+    reply->is_reply = 1;
+    reply->pre_transformed = 1;
+    reply->data = w.data;
+    reply->data_size = w.size;
+    reply->offsets_size = w.noffsets * sizeof(uint64_t);
+    reply->offsets = malloc(reply->offsets_size ? reply->offsets_size : 8);
+    memcpy(reply->offsets, w.offsets, reply->offsets_size);
+    reply->n_install_fds = n_install;
+    for (int i = 0; i < n_install; i++) {
+        reply->install_fds[i] = install_fds[i];
+        reply->install_fd_offsets[i] = install_offs[i];
+    }
+    bproc_queue_txn(from, reply);
+}
+
 /* Route a BC_TRANSACTION. Appends BR command(s) to out; returns
  * bytes appended. */
 static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
@@ -3359,6 +3831,25 @@ static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
             binder_proc_gone(g_ctx_mgr[from->domain]))
             binder_proc_died(nfd, g_ctx_mgr[from->domain]);
         pid_t mgr = g_ctx_mgr[from->domain];
+        if (mgr && from->domain == 0 &&
+            (tr->code == 1 || tr->code == 2)) {
+            /* Virtual SurfaceFlinger cannot register with the real
+             * servicemanager; answer get/checkService for it from
+             * the supervisor registry, route everything else. */
+            struct parcel_rd pr = { txn->data, txn->data_size, 0 };
+            (void)parcel_rd_i32(&pr); (void)parcel_rd_i32(&pr);
+            (void)parcel_rd_i32(&pr);
+            char ifc[128] = "", nm[160] = "";
+            parcel_rd_string16(&pr, ifc, sizeof(ifc));
+            parcel_rd_string16(&pr, nm, sizeof(nm));
+            if (!strcmp(nm, "SurfaceFlinger")) {
+                binder_registry_txn(nfd, from, txn);
+                btxn_free(txn);
+                uint32_t br = BR_TRANSACTION_COMPLETE;
+                if (cap >= 4) memcpy(out, &br, 4);
+                return cap >= 4 ? 4 : 0;
+            }
+        }
         if (mgr) {
             /* Including mgr == sender: the context manager's own
              * handle-0 transactions (addService("manager") shape)
@@ -3408,6 +3899,13 @@ static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
         if (!node) {
             btxn_free(txn);
             uint32_t br = BR_FAILED_REPLY;
+            if (cap >= 4) memcpy(out, &br, 4);
+            return cap >= 4 ? 4 : 0;
+        }
+        if (node->virt) {
+            binder_virt_txn(from, node, txn);
+            btxn_free(txn);
+            uint32_t br = BR_TRANSACTION_COMPLETE;
             if (cap >= 4) memcpy(out, &br, 4);
             return cap >= 4 ? 4 : 0;
         }
@@ -4867,6 +5365,7 @@ static int supervise(int nfd, pid_t initial) {
     uint64_t rep_args[3] = { 0, 0, 0 };
     long rep_count = 0;
     int initial_rc = -1;
+    struct timespec initial_exit_at = { 0, 0 };
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (;;) {
@@ -4876,7 +5375,10 @@ static int supervise(int nfd, pid_t initial) {
             pid_t w = waitpid(-1, &status, WNOHANG);
             if (w <= 0) break;
             int rc = status_to_rc(status, w, w == initial);
-            if (w == initial) initial_rc = rc;
+            if (w == initial) {
+                initial_rc = rc;
+                clock_gettime(CLOCK_MONOTONIC, &initial_exit_at);
+            }
             binder_proc_died(nfd, w);
         }
         if (g_timeout_sec > 0) {
@@ -4922,6 +5424,29 @@ static int supervise(int nfd, pid_t initial) {
                 for (struct tracee *t = g_tracees; t; t = t->next)
                     if (t->pid != initial && kill(t->pid, 0) == 0) alive = 1;
                 if (!alive) { fflush(g_log); return initial_rc; }
+                /* P4a linger: a leftover daemon/orphan (binder_test
+                 * server after SIGSYS death) kept the supervisor
+                 * alive 10s past guest exit. After --linger
+                 * seconds, kill remaining tracees and return. */
+                if (g_linger_sec > 0 && initial_exit_at.tv_sec) {
+                    struct timespec now;
+                    clock_gettime(CLOCK_MONOTONIC, &now);
+                    if (now.tv_sec - initial_exit_at.tv_sec >=
+                        g_linger_sec) {
+                        fprintf(stderr, "skernel: initial guest "
+                                "exited %ds ago, killing leftover "
+                                "tracees\n", g_linger_sec);
+                        for (struct tracee *t = g_tracees; t;
+                             t = t->next)
+                            if (t->pid != initial)
+                                kill(t->pid, SIGKILL);
+                        int status;
+                        while (waitpid(-1, &status, 0) > 0)
+                            ;
+                        fflush(g_log);
+                        return initial_rc;
+                    }
+                }
             }
             continue;
         }
@@ -5735,6 +6260,12 @@ int main(int argc, char **argv) {
         } else if (i + 1 < argc && !strcmp(argv[i], "--gid")) {
             g_gid = atoi(argv[i + 1]);
             i += 2;
+        } else if (i + 1 < argc && !strcmp(argv[i], "--frame-file")) {
+            g_frame_file = argv[i + 1];
+            i += 2;
+        } else if (i + 1 < argc && !strcmp(argv[i], "--linger")) {
+            g_linger_sec = atoi(argv[i + 1]);
+            i += 2;
         } else if (!strcmp(argv[i], "--no-seccomp")) {
             g_no_seccomp = 1;
             i += 1;
@@ -5743,6 +6274,7 @@ int main(int argc, char **argv) {
     if (argc - i < 2) {
         fprintf(stderr,
                 "usage: skernel [--log FILE] [--timeout SEC] [--uid N] "
+                "[--frame-file FILE] [--linger SEC] "
                 "[--gid N] [--no-seccomp] ROOTFS GUEST_PROG [ARGS...]\n");
         return 2;
     }
@@ -5756,6 +6288,7 @@ int main(int argc, char **argv) {
     int guest_argc = argc - (i + 1);
     normalize_guest("/", guest_prog, g_initial_exe, sizeof(g_initial_exe));
 
+    virt_sf_init();
     /* binder arena: pre-mapped at a fixed VA before fork so every
      * guest process has it at the same address (COW); supervisor
      * writes delivered parcels there via process_vm_writev. */

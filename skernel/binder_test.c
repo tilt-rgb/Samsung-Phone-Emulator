@@ -1242,13 +1242,23 @@ int main(int argc, char **argv) {
     p_i32(&in, 15);
     rc = transact(0, 4, &in, &reply, 0);
     count = -1;
+    int sf_found = 0;
     if (rc == 0) {
         struct reader rd = { reply.data, reply.size, 0 };
         r_i32(&rd);
         count = r_i32(&rd);
+        for (int i = 0; i < count; i++) {
+            char name[160];
+            r_string16(&rd, name, sizeof(name));
+            printf("  service: %s\n", name);
+            if (strcmp(name, "SurfaceFlinger") == 0) sf_found = 1;
+        }
     }
-    CHECK(rc == 0 && count == 0,
-          "registry resumes after claimer death count=%d", count);
+    /* P4b: supervisor pre-registers virtual SurfaceFlinger, so the
+     * resumed registry lists exactly that one service. */
+    CHECK(rc == 0 && count == 1 && sf_found,
+          "registry resumes after claimer death count=%d sf=%d",
+          count, sf_found);
     /* property_service v2 setprop (supervisor fake init socket);
      * two sequential connections, like binder_test then the
      * external setprop binary on device */
