@@ -4757,8 +4757,9 @@ static void handle_openat(int nfd, struct seccomp_notif *req,
     /* HAL-loading opens are decisive for mapper discovery and
      * were invisible in the fix4 photo (buried in --log, DIAG
      * tail filled with startup openat spam). Mirror to stderr. */
-    if (strstr(guest_abs, "vintf") || strstr(guest_abs, "/lib64/hw/") ||
-        strstr(guest_abs, "/lib/hw/"))
+    if (strstr(guest_abs, "vintf") || strstr(guest_abs, "manifest") ||
+        strstr(guest_abs, "mapper") || strstr(guest_abs, "gralloc") ||
+        strstr(guest_abs, "/lib64/hw/") || strstr(guest_abs, "/lib/hw/"))
         fprintf(stderr, "skernel: hal-open %s -> %s\n", guest_abs,
                 fd < 0 ? strerror(saved) : "ok");
     if (fd < 0) {
@@ -4787,6 +4788,11 @@ static void handle_path_op(int nfd, struct seccomp_notif *req,
     enum path_class pc = resolve_for(t, dirfd, path, nofollow,
                                      guest_abs, sizeof(guest_abs),
                                      host, sizeof(host));
+    if (strstr(guest_abs, "vintf") || strstr(guest_abs, "manifest") ||
+        strstr(guest_abs, "mapper") || strstr(guest_abs, "gralloc") ||
+        strstr(guest_abs, "/lib64/hw/") || strstr(guest_abs, "/lib/hw/"))
+        fprintf(stderr, "skernel: hal-path %s %s pc=%d\n",
+                syscall_name(nr), guest_abs, (int)pc);
     /* /proc/self/exe|cwd readlink lies */
     if (nr == __NR_readlinkat &&
         (!strcmp(guest_abs, "/proc/self/exe") ||
@@ -5256,7 +5262,12 @@ static void logdw_sink_drain(void) {
              strcasestr(tagbuf, "vintf") || strcasestr(tagbuf, "gralloc") ||
              strcasestr(msgbuf, "passthrough") ||
              strcasestr(msgbuf, "dlopen") || strcasestr(msgbuf, "mapper") ||
-             strcasestr(msgbuf, "manifest"));
+             strcasestr(msgbuf, "manifest") ||
+             strcasestr(msgbuf, "transport") ||
+             strcasestr(msgbuf, "hwservicemanager") ||
+             strcasestr(msgbuf, "waited") ||
+             strcasestr(msgbuf, "could not") ||
+             strcasestr(msgbuf, "missing"));
         if (prio >= 5 || hal_log)
             fprintf(stderr, "guestlog %s/%.*s (%d): %.*s\n", pname,
                     (int)taglen, tag, pid, (int)msglen, msg);

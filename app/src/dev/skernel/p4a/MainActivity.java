@@ -129,6 +129,9 @@ public class MainActivity extends Activity {
         log("P4A extract done p3-test exists=" + p3test.exists()
                 + " p4-test exists=" + new File(rootfs, "system/bin/p4-test").exists()
                 + " p5-test exists=" + new File(rootfs, "system/bin/p5-test").exists());
+        log("P4A rootfs-version="
+                + readSmall(new File(rootfs,
+                        "system/etc/skernel-rootfs-version")));
 
         File probe = new File(ai.nativeLibraryDir, "libprobe.so");
         log("P4A-STEP probe exec " + probe.getAbsolutePath()
@@ -227,7 +230,9 @@ public class MainActivity extends Activity {
         java.util.regex.Pattern pat = java.util.regex.Pattern.compile(
                 "CKPT|LIBGUI|gralloc|skernel-mapper|fatal|signal|abort|exit="
                         + "|sf: (dequeue|request|connect)"
-                        + "|guestlog|passthrough|dlopen|hal-open|sku |check exit",
+                        + "|guestlog|passthrough|dlopen|hal-open|hal-path"
+                        + "|sku |check exit|rootfs-version|hwservicemanager"
+                        + "|transport|waited|could not|missing|killed",
                 java.util.regex.Pattern.CASE_INSENSITIVE);
         // fix4 photo: DIAG tail was startup openat(mapper@*.so)
         // spam; decisive lines (guestlog/passthrough/hal-open)
@@ -262,7 +267,7 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
             // log file unreadable: stdout hits still shown
         }
-        int from = Math.max(0, hits.size() - 30);
+        int from = Math.max(0, hits.size() - 40);
         log("==== P5A-DIAG (skernel exit=" + rc + ", notify spam filtered="
                 + lastNotifySpam + ", showing last " + (hits.size() - from)
                 + "/" + hits.size() + " relevant lines) ====");
