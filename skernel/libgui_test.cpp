@@ -55,10 +55,26 @@ extern "C" {
 // libbinder wrote through x8 -> SIGSEGV (P5a on-device, exit 139).
 sp<IBinder> defaultServiceManager()
         asm("_ZN7android21defaultServiceManagerEv");
-// BpServiceManager::getService(string const&, sp<IBinder>*) -- the
-// concrete class behind defaultServiceManager() in A14 libbinder.
-int smGetService(void* self, const std::string& name, sp<IBinder>* out)
-        asm("_ZN7android2os16BpServiceManager10getServiceERKNSt3__112basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEEPNS_2spINS_7IBinderEEE");
+// defaultServiceManager() returns the legacy IServiceManager,
+// concretely a ServiceManagerShim wrapping os::IServiceManager --
+// NOT an os::BpServiceManager. Calling BpServiceManager::getService
+// on it was wrong twice over (P5a on-device exit 139 after the
+// defaultServiceManager fix): (1) the AIDL Bp method returns
+// binder::Status BY VALUE via sret x8 (disasm: mov x19,x8 then
+// str x8,[x19],#8), so declaring it int-returning left x8 garbage;
+// (2) `this` layout differs (Bp mRemote at +16 vs Shim
+// mServiceManager at +8). Use the Shim's own legacy API instead:
+// sp<IBinder> ServiceManagerShim::checkService(String16 const&) const
+// -- sp return via x8, this in x0, &name in x1 (disasm verified).
+struct String16 {
+    const void* mString;
+};
+void string16Ctor(String16* self, const char* s)
+        asm("_ZN7android8String16C1EPKc");
+void string16Dtor(String16* self)
+        asm("_ZN7android8String16D1Ev");
+sp<IBinder> smCheckService(void* self, const String16& name)
+        asm("_ZNK7android18ServiceManagerShim12checkServiceERKNS_8String16E");
 // libgui: sp<IGraphicBufferProducer> IGraphicBufferProducer::asInterface(sp<IBinder> const&)
 // Same sret rule as defaultServiceManager: sp<> return goes via x8,
 // the binder argument is the first regular arg (x0).
@@ -119,15 +135,16 @@ extern "C" int libgui_test_main(int argc, char** argv) {
     if (!sm) { printf("LIBGUI-TEST FAIL no service manager\n"); return 1; }
     printf("libgui_test: service manager %p\n", (void*)sm.get());
 
-    sp<IBinder> producerBinder;
-    CKPT("before getService(skernel.producer)");
-    int rc = smGetService(sm.get(), std::string("skernel.producer"),
-                          &producerBinder);
-    CKPT("after getService rc=%d binder=%p", rc,
-         (void*)producerBinder.get());
-    printf("libgui_test: getService(skernel.producer) rc=%d binder=%p\n",
-           rc, (void*)producerBinder.get());
-    if (rc != 0 || !producerBinder) {
+    String16 producerName;
+    string16Ctor(&producerName, "skernel.producer");
+    CKPT("before checkService(skernel.producer)");
+    sp<IBinder> producerBinder = smCheckService(sm.get(), producerName);
+    CKPT("after checkService binder=%p", (void*)producerBinder.get());
+    string16Dtor(&producerName);
+    printf("libgui_test: checkService(skernel.producer) binder=%p\n",
+           (void*)producerBinder.get());
+    int rc = 0;
+    if (!producerBinder) {
         printf("LIBGUI-TEST FAIL no producer\n");
         return 1;
     }
