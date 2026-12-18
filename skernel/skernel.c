@@ -3833,7 +3833,7 @@ static void sf_write_dynamic_display_info(struct parcel_wr *w) {
 }
 
 struct sf_cached_buffer {
-    int32_t cached_id;
+    uint64_t cached_id;
     int fd; /* supervisor dup of guest memfd */
     uint32_t w, h, stride;
     int32_t format;
@@ -3940,25 +3940,18 @@ static void rd_flattenable_skip(struct parcel_rd *r) {
     rd_skip(r, ((size_t)len + 3) & ~(size_t)3);
     if (fds > 0) rd_skip(r, (size_t)fds * 24);
 }
-static void rd_sized_bytes_skip(struct parcel_rd *r) {
-    /* Region/HdrMetadata: i32 flattenedSize + bytes pad4 */
-    int32_t len = parcel_rd_i32(r);
-    if (len > 0) rd_skip(r, ((size_t)len + 3) & ~(size_t)3);
-}
+/* Parcel::writeParcelable: i32 non-null marker (1), then i32 size
+ * covering the size word itself + payload. P6 fix4: the old skip
+ * read the marker as the size, so FrameTimelineInfo/WindowInfo/
+ * metadata/BufferData all desynced the layer_state parse. */
 static void rd_parcelable_skip(struct parcel_rd *r) {
+    int32_t marker = parcel_rd_i32(r);
+    if (!marker) return;
     size_t start = r->pos;
     int32_t size = parcel_rd_i32(r);
     if (size >= 4) {
         r->pos = start + (size_t)size;
         if (r->pos > r->size) r->pos = r->size;
-    }
-}
-static void rd_layer_metadata_skip(struct parcel_rd *r) {
-    int32_t count = parcel_rd_i32(r);
-    for (int32_t i = 0; i < count && i < 1024; i++) {
-        (void)parcel_rd_i32(r); /* key */
-        int32_t len = parcel_rd_i32(r); /* byteVector */
-        if (len > 0) rd_skip(r, ((size_t)len + 3) & ~(size_t)3);
     }
 }
 /* Last transaction-completed callback seen in a layer_state.
@@ -3971,14 +3964,16 @@ static int32_t g_sf_cb_type;
 static int g_sf_cb_valid;
 
 static void rd_callback_vector_skip(struct parcel_rd *r, pid_t from) {
-    /* listenerCallbacks: count x { strongBinder; CallbackIdVector }
-     * CallbackIdVector: count x { i32 1; i64 id; i32 type } */
+    /* listeners: writeVectorSize count x { strongBinder;
+     * writeParcelableVector callbackIds: count x writeParcelable
+     * CallbackId { marker, size, i64 id, i32 type } } */
     int32_t count = parcel_rd_i32(r);
     for (int32_t i = 0; i < count && i < 1024; i++) {
         struct bnode *listener = rd_binder(r, from);
         int32_t n = parcel_rd_i32(r);
         for (int32_t j = 0; j < n && j < 1024; j++) {
-            (void)parcel_rd_i32(r); /* parcelable header */
+            (void)parcel_rd_i32(r); /* parcelable marker */
+            (void)parcel_rd_i32(r); /* parcelable size */
             int64_t id = parcel_rd_i64(r);
             int32_t type = parcel_rd_i32(r);
             if (listener) {
@@ -3996,10 +3991,7 @@ static void rd_nullable_surfacecontrol_skip(struct parcel_rd *r,
     if (!has) return;
     (void)rd_binder(r, from); /* client */
     (void)rd_binder(r, from); /* handle */
-    (void)parcel_rd_i32(r); /* layerId */
-    char tmp[64];
-    parcel_rd_string16(r, tmp, sizeof(tmp)); /* name */
-    rd_skip(r, 16); /* u32 x4 */
+    rd_skip(r, 20); /* layerId, transformHint, w, h, format */
 }
 
 /* Supervisor-originated one-way transaction to a guest listener.
@@ -4056,7 +4048,8 @@ static void sf_send_release(int nfd, struct bnode *listener,
                             uint64_t buffer_id, uint64_t frame_number) {
     struct parcel_wr w = { 0 };
     sf_listener_token(&w);
-    parcel_wr_i32(&w, 1); /* writeParcelable header */
+    parcel_wr_i32(&w, 1); /* writeParcelable marker */
+    parcel_wr_i32(&w, 20); /* size: size word + id + frame */
     parcel_wr_i64(&w, (int64_t)buffer_id);
     parcel_wr_i64(&w, (int64_t)frame_number);
     parcel_wr_i32(&w, 4); /* Fence flattenedSize */
@@ -4089,11 +4082,14 @@ static void sf_send_transaction_completed(int nfd) {
     int64_t latch = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
     struct parcel_wr w = { 0 };
     sf_listener_token(&w);
-    parcel_wr_i32(&w, 1); /* ListenerStats header */
+    parcel_wr_i32(&w, 1); /* ListenerStats marker */
+    parcel_wr_i32(&w, 60); /* ListenerStats size */
     parcel_wr_i32(&w, 1); /* transactionStatsCount */
-    parcel_wr_i32(&w, 1); /* TransactionStats header */
+    parcel_wr_i32(&w, 1); /* TransactionStats marker */
+    parcel_wr_i32(&w, 48); /* TransactionStats size */
     parcel_wr_i32(&w, 1); /* callbackIdCount */
-    parcel_wr_i32(&w, 1); /* CallbackId header */
+    parcel_wr_i32(&w, 1); /* CallbackId marker */
+    parcel_wr_i32(&w, 16); /* CallbackId size */
     parcel_wr_i64(&w, id);
     parcel_wr_i32(&w, type);
     parcel_wr_i64(&w, latch);
@@ -4105,15 +4101,22 @@ static void sf_send_transaction_completed(int nfd) {
     sf_send_listener_txn(nfd, listener, 1, &w);
 }
 
+/* BufferData parcelable (writeParcelable marker+size, then):
+ * i32 flags, bool hasBuffer + GraphicBuffer flattenable,
+ * bool hasFence + Fence flattenable, u64 frameNumber,
+ * releaseBufferListener binder, releaseBufferEndpoint binder,
+ * cachedBuffer token binder, u64 cachedBuffer.id, bool hasBarrier,
+ * u64 barrierFrameNumber, u32 producerId. Order proved against
+ * guest libgui BufferData::writeToParcel shape (A14 Samsung). */
 static void sf_parse_buffer_data(int nfd, struct parcel_rd *r,
                                  struct bproc *from) {
-    int32_t cached_id = parcel_rd_i32(r);
+    (void)parcel_rd_i32(r); /* parcelable marker */
+    (void)parcel_rd_i32(r); /* parcelable size */
+    int32_t flags = parcel_rd_i32(r);
     int32_t has_buffer = parcel_rd_i32(r);
     struct sf_cached_buffer *cb = NULL;
-    for (struct sf_cached_buffer *c = g_sf_cache; c; c = c->next)
-        if (c->cached_id == cached_id) cb = c;
+    uint64_t gb_id = 0;
     if (has_buffer) {
-        /* GraphicBuffer flattenable */
         size_t start = r->pos;
         int32_t len = parcel_rd_i32(r);
         int32_t fds = parcel_rd_i32(r);
@@ -4129,9 +4132,13 @@ static void sf_parse_buffer_data(int nfd, struct parcel_rd *r,
             if (fo.type == BINDER_TYPE_FD) guest_fd = (int)fo.fd;
         }
         if (gb && gb[0] == 0x47423031 /*GB01*/) {
+            gb_id = ((uint64_t)(uint32_t)gb[7] << 32) |
+                    (uint32_t)gb[8]; /* id hi/lo dwords */
+            for (struct sf_cached_buffer *c = g_sf_cache; c; c = c->next)
+                if (c->cached_id == gb_id) cb = c;
             if (!cb) {
                 cb = calloc(1, sizeof(*cb));
-                cb->cached_id = cached_id;
+                cb->cached_id = gb_id;
                 cb->fd = -1;
                 cb->next = g_sf_cache;
                 g_sf_cache = cb;
@@ -4140,8 +4147,7 @@ static void sf_parse_buffer_data(int nfd, struct parcel_rd *r,
             cb->h = (uint32_t)gb[2];
             cb->stride = (uint32_t)gb[3];
             cb->format = gb[4];
-            cb->buffer_id = ((uint64_t)(uint32_t)gb[7] << 32) |
-                            (uint32_t)gb[8]; /* id hi/lo dwords */
+            cb->buffer_id = gb_id;
             if (guest_fd >= 0) {
                 int sfd = pidfd_getfd_from(from->tgid, guest_fd);
                 if (sfd >= 0) {
@@ -4152,13 +4158,16 @@ static void sf_parse_buffer_data(int nfd, struct parcel_rd *r,
                             guest_fd, strerror(-sfd));
                 }
             }
-            fprintf(g_log, "  sf: bufferData cachedId=%d %ux%u "
+            fprintf(g_log, "  sf: bufferData flags=%d %ux%u "
                     "stride=%u fmt=%d bufferId=%llu guestFd=%d\n",
-                    cached_id, cb->w, cb->h, cb->stride, cb->format,
-                    (unsigned long long)cb->buffer_id, guest_fd);
+                    flags, cb->w, cb->h, cb->stride, cb->format,
+                    (unsigned long long)gb_id, guest_fd);
+            fprintf(stderr, "sf: bufferData %ux%u fmt=%d "
+                    "bufferId=%llu\n", cb->w, cb->h, cb->format,
+                    (unsigned long long)gb_id);
         } else {
-            fprintf(g_log, "  sf: bufferData cachedId=%d len=%d "
-                    "fds=%d not GB01\n", cached_id, len, fds);
+            fprintf(g_log, "  sf: bufferData len=%d fds=%d "
+                    "not GB01\n", len, fds);
         }
         r->pos = start;
         rd_flattenable_skip(r);
@@ -4167,26 +4176,53 @@ static void sf_parse_buffer_data(int nfd, struct parcel_rd *r,
     if (has_fence) rd_flattenable_skip(r);
     uint64_t frame_number = (uint64_t)parcel_rd_i64(r);
     struct bnode *listener = rd_binder(r, from->tgid);
-    (void)rd_binder(r, from->tgid);
-    (void)rd_binder(r, from->tgid); /* weakListener */
-    uint64_t cb_id = (uint64_t)parcel_rd_i64(r);
-    int32_t has_acquire = parcel_rd_i32(r);
-    uint64_t acquire = (uint64_t)parcel_rd_i64(r);
-    int32_t api = parcel_rd_i32(r);
+    (void)rd_binder(r, from->tgid); /* releaseBufferEndpoint */
+    (void)rd_binder(r, from->tgid); /* cachedBuffer token */
+    uint64_t cached_id = (uint64_t)parcel_rd_i64(r);
+    int32_t has_barrier = parcel_rd_i32(r);
+    uint64_t barrier_frame = (uint64_t)parcel_rd_i64(r);
+    uint32_t producer_id = (uint32_t)parcel_rd_i32(r);
+    if (!cb && cached_id) {
+        for (struct sf_cached_buffer *c = g_sf_cache; c; c = c->next)
+            if (c->cached_id == cached_id) cb = c;
+    }
     fprintf(g_log, "  sf: bufferData frame=%llu listener=%s "
-            "cbId=%llu acquire=%d/%llu api=%d cached=%s\n",
+            "cachedId=%llu barrier=%d/%llu producer=%u cached=%s\n",
             (unsigned long long)frame_number,
             listener ? "yes" : "null",
-            (unsigned long long)cb_id, has_acquire,
-            (unsigned long long)acquire, api, cb ? "yes" : "no");
+            (unsigned long long)cached_id, has_barrier,
+            (unsigned long long)barrier_frame, producer_id,
+            cb ? "yes" : "no");
     if (cb && cb->fd >= 0)
         sf_present_buffer(cb->fd, cb->w, cb->h, cb->stride,
                           cb->format, "blast");
     if (listener)
-        sf_send_release(nfd, listener, cb ? cb->buffer_id : 0,
+        sf_send_release(nfd, listener,
+                        cb ? cb->buffer_id : cached_id,
                         frame_number);
 }
 
+/* layer_state_t::write order (guest Samsung A14 libgui; border/
+ * dimming/cachingHint present in this build, no reparent field):
+ * surface, layerId, what, x, y, z, layerStack, flags, mask,
+ * matrix22, crop, relative, parent, color f32x4, WindowInfo
+ * parcelable, transparentRegion flattenable, bufferTransform,
+ * transformToDisplayInverse, borderEnabled, borderWidth,
+ * borderColor f32x4, dataspace, hdrMetadata flattenable,
+ * surfaceDamage flattenable, api, sideband bool[+native handle],
+ * colorTransform 16f, cornerRadius, backgroundBlurRadius,
+ * metadata parcelable, bgColor f32x4, bgColorDataspace,
+ * colorSpaceAgnostic, listeners, shadowRadius,
+ * frameRateSelectionPriority, frameRate, frameRateCompatibility,
+ * changeFrameRateStrategy, defaultFrameRateCompatibility,
+ * frameRateCategory, frameRateCategorySmoothSwitchOnly,
+ * frameRateSelectionStrategy, fixedTransformHint, autoRefresh,
+ * dimmingEnabled, blurRegions, stretchEffect flattenable,
+ * bufferCrop, destinationFrame, isTrustedOverlay, dropInputMode,
+ * hasBufferData bool [+BufferData parcelable],
+ * trustedPresentationThresholds parcelable,
+ * trustedPresentationListener parcelable, currentHdrSdrRatio,
+ * desiredHdrSdrRatio, cachingHint. Bools/bytes are i32 on wire. */
 static void sf_parse_layer_state(int nfd, struct parcel_rd *r,
                                  struct bproc *from) {
     struct bnode *handle = rd_binder(r, from->tgid);
@@ -4195,54 +4231,56 @@ static void sf_parse_layer_state(int nfd, struct parcel_rd *r,
     rd_skip(r, 24); /* x y z layerStack flags mask */
     rd_skip(r, 16); /* matrix22 */
     rd_skip(r, 16); /* crop Rect */
-    rd_nullable_surfacecontrol_skip(r, from->tgid); /* relativeTo */
+    rd_nullable_surfacecontrol_skip(r, from->tgid); /* relative */
     rd_nullable_surfacecontrol_skip(r, from->tgid); /* parent */
-    rd_skip(r, 16); /* color halfs as f32 x4 */
-    int32_t fv = parcel_rd_i32(r); /* floatVector */
-    if (fv > 0 && fv < 4096) rd_skip(r, (size_t)fv * 4);
-    rd_skip(r, 16); /* FloatRect */
+    rd_skip(r, 16); /* color f32 x4 */
     rd_parcelable_skip(r); /* WindowInfo */
-    rd_sized_bytes_skip(r); /* transparentRegionHint */
+    rd_flattenable_skip(r); /* transparentRegion */
     uint32_t transform = (uint32_t)parcel_rd_i32(r);
-    rd_skip(r, 4 + 4 + 4 + 16); /* toDisplayInverse, bool, f32, halfs */
+    rd_skip(r, 4 + 4 + 4 + 16);
+    /* transformToDisplayInverse, borderEnabled, borderWidth,
+     * borderColor f32x4 */
     uint32_t dataspace = (uint32_t)parcel_rd_i32(r);
-    rd_sized_bytes_skip(r); /* HdrMetadata */
-    rd_sized_bytes_skip(r); /* surfaceDamage Region */
+    rd_flattenable_skip(r); /* hdrMetadata */
+    rd_flattenable_skip(r); /* surfaceDamageRegion */
     int32_t api = parcel_rd_i32(r);
     int32_t has_sideband = parcel_rd_i32(r);
     if (has_sideband) {
-        /* native_handle: version numFds numInts data... */
-        (void)parcel_rd_i32(r);
+        (void)parcel_rd_i32(r); /* native_handle version */
         int32_t nf = parcel_rd_i32(r);
         int32_t ni = parcel_rd_i32(r);
         rd_skip(r, (size_t)(nf + ni > 0 ? nf + ni : 0) * 4);
         if (nf > 0) rd_skip(r, (size_t)nf * 24);
     }
-    rd_skip(r, 64); /* color matrix */
+    rd_skip(r, 64); /* colorTransform mat4 */
     rd_skip(r, 4 + 4); /* cornerRadius, backgroundBlurRadius */
-    rd_layer_metadata_skip(r);
-    rd_skip(r, 16 + 4 + 4); /* halfs, u32, bool */
-    rd_callback_vector_skip(r, from->tgid);
-    struct bnode *release_listener = rd_binder(r, from->tgid);
-    rd_skip(r, 4 + 4 + 4 + 12 + 4 + 4 + 4);
-    /* frameRate, i32, f32, 3 byte-i32, u32, bool, bool */
+    rd_parcelable_skip(r); /* metadata */
+    rd_skip(r, 16 + 4 + 4); /* bgColor, bgDataspace, agnostic */
+    rd_callback_vector_skip(r, from->tgid); /* listeners */
+    rd_skip(r, 4 + 4 + 4); /* shadow, priority, frameRate */
+    rd_skip(r, 4 * 4); /* compat/change/default/category bytes */
+    rd_skip(r, 4 + 4); /* smoothSwitchOnly, selectionStrategy */
+    rd_skip(r, 4 + 4 + 4); /* fixedHint, autoRefresh, dimming */
     int32_t blur = parcel_rd_i32(r);
-    if (blur > 0 && blur < 1024) rd_skip(r, (size_t)blur * 64);
-    rd_skip(r, 40); /* StretchEffect */
+    if (blur > 0 && blur < 1024) rd_skip(r, (size_t)blur * 40);
+    rd_flattenable_skip(r); /* stretchEffect */
     rd_skip(r, 16 + 16); /* bufferCrop, destinationFrame */
-    rd_skip(r, 4 + 4); /* bool, u32 */
+    rd_skip(r, 4 + 4); /* isTrustedOverlay, dropInputMode */
     int32_t has_buffer_data = parcel_rd_i32(r);
     fprintf(g_log, "  sf: layerState handle=%s layerId=%d "
             "what=%#llx transform=%u dataspace=%u api=%d "
-            "bufferData=%d releaseListener=%s pos=%zu/%zu\n",
+            "bufferData=%d pos=%zu/%zu\n",
             handle ? "yes" : "null", layer_id,
             (unsigned long long)what, transform, dataspace, api,
-            has_buffer_data, release_listener ? "yes" : "null",
+            has_buffer_data, r->pos, r->size);
+    fprintf(stderr, "sf: layerState layerId=%d what=%#llx "
+            "bufferData=%d pos=%zu/%zu\n", layer_id,
+            (unsigned long long)what, has_buffer_data,
             r->pos, r->size);
     if (has_buffer_data) sf_parse_buffer_data(nfd, r, from);
-    rd_parcelable_skip(r);
-    rd_parcelable_skip(r);
-    rd_skip(r, 4 + 4 + 4);
+    rd_parcelable_skip(r); /* trustedPresentationThresholds */
+    rd_parcelable_skip(r); /* trustedPresentationListener */
+    rd_skip(r, 4 + 4 + 4); /* hdr ratios, cachingHint */
 }
 
 static void sf_set_transaction_state(int nfd, struct parcel_rd *r,

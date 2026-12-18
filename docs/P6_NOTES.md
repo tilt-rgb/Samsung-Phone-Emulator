@@ -192,3 +192,39 @@ Rootfs version `p6-bootanim-fix3-parcelable-markers`.
 VM: SF-SYNTH PASS (display info exc=0 marker=1 size=132
 reply=140, mode 1080x2340 active=0, release+completed),
 FRAME-TEST PASS 90 frames, BINDER_TEST PASSED.
+
+## P6 fix4: layer_state_t parse (2026-12-18)
+
+Fix3 retest: createSurface samsungani565 layerId=7, mapper/
+allocator passthrough, setTransactionState arrived, but
+layerState bufferData=0 with bogus what/pos and no frame.
+Root causes in supervisor parser (all ours):
+
+- rd_parcelable_skip read the writeParcelable marker (1) as
+  the size, so FrameTimelineInfo/WindowInfo/metadata/
+  BufferData desynced everything after them.
+- layer_state field order was invented in places (floatVector/
+  FloatRect before WindowInfo, Region/HdrMetadata as sized
+  bytes missing fdCount, metadata without parcelable header,
+  a releaseListener binder that does not exist in
+  layer_state_t, blur region 64B instead of 40B, stretchEffect
+  without flattenable header).
+- BufferData shape was invented (cachedId first); real order:
+  flags, hasBuffer+GraphicBuffer, hasFence+Fence, frameNumber,
+  releaseBufferListener, releaseBufferEndpoint, cached token,
+  cached id u64, hasBarrier, barrierFrameNumber, producerId,
+  wrapped in writeParcelable marker+size.
+- CallbackId/ReleaseCallbackId/ListenerStats parcels also
+  lacked parcelable size words.
+
+Fix4 rewrites sf_parse_layer_state/sf_parse_buffer_data in
+guest write() order (Samsung A14 libgui has border/dimming/
+cachingHint/dropInputMode, no reparent field; bools/bytes are
+i32 on wire; WindowInfoHandle writes WindowInfo parcelable).
+Cached buffers keyed by u64 buffer id; present RGB565 from
+memfd, release via BufferData listener.
+Rootfs version `p6-bootanim-fix4-layer-state`.
+VM: SF-SYNTH PASS with real-shape parcel (layers=1 layerId=7
+what=0x200000 bufferData=1, 4x2 RGB565 red presented as
+ff0000ff, release+completed byte-exact with sizes),
+FRAME-TEST PASS 90 frames, BINDER_TEST PASSED.
