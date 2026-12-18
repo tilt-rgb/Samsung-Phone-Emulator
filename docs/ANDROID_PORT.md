@@ -148,18 +148,25 @@ UFS 3.1) in the 8 GB RAM variant. Assessment:
   (root, `oom_score_adj`). "RAM Boost" style virtual RAM is swap, not
   physical memory, and does not change this math.
 - **KVM access**: to be verified on the device (`/dev/kvm` presence,
-  kernel config, virtualization feature). Motorola has an official
+  kernel config, virtualization feature). This unit is confirmed fully
+  stock with a locked bootloader (2026-12-18), so today no app or shell
+  process on it can be assumed to open `/dev/kvm`. Motorola has an official
   bootloader-unlock program for eligible retail models, which would make
-  the root + SELinux-policy route for `/dev/kvm` possible; whether this
-  unit is eligible/unlocked/rooted is still to confirm. Unlocking wipes
-  the device and affects warranty/Play Integrity, so it is a deliberate
-  decision, not a default step.
+  the root + SELinux-policy route for `/dev/kvm` possible. Unlocking wipes
+  the device and affects warranty/Play Integrity/banking apps, so it is a
+  deliberate decision, not a default step — and it should only be taken
+  after the non-destructive adb checks confirm the kernel actually exposes
+  KVM. M1 (NDK core build with stubs, interpreter smoke test) does not
+  need unlock or root and can proceed either way; M2+ (KVM backend, stock
+  firmware) is gated on unlock+root unless the adb checks reveal a usable
+  AVF/shell path.
 - **Storage**: 256 GB UFS 3.1 is enough for firmware inputs plus the guest
   disk image, with room to spare if the image is kept sparse.
 
 ## Open questions for the host device
 
-- Does the Edge 70 expose `/dev/kvm`, and is the bootloader already
-  unlocked / the device rooted?
+- Does the Edge 70 expose `/dev/kvm` (adb checks pending), and is the
+  owner willing to unlock the bootloader and root it — wiping it and
+  affecting warranty/Play Integrity — to reach M2+?
 - Is a headless adb-driven binary acceptable for M1–M3, with the APK UI
   only at M4?
