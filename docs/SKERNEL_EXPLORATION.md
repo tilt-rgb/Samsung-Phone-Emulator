@@ -100,8 +100,13 @@ is distributed with any of this.
 
 ## Scope choices to make before P1
 
-1. **Goal**: One UI Home on screen (full system), Samsung apps in a
-   container (VirtualApp-style, much smaller), or proof-of-concept only?
+1. **Goal**: confirmed 2026-12-18 — One UI Home on screen (full system),
+   not just a Samsung-apps container. P0 tooling:
+   `tools/skernel-inventory.py` scans an extracted `super_dump/` tree and
+   reports partitions, build identity, ELF executables/interpreters/
+   DT_NEEDED, init services (Samsung-flavoured ones flagged), HAL
+   binaries, and APEX modules, as Markdown + JSON. It only reads files;
+   it never executes guest code.
 2. **Firmware source**: user-supplied S23 package, extracted on PC and
    copied over, vs in-app download/extraction like iDroid.
 3. **Host checks first** (non-destructive, via adb): kernel version,
