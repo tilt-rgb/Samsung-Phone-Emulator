@@ -13,14 +13,27 @@
 //  - hardware::Status is {i32 exception, i32 error, std::string}
 //    (32 bytes); Return<T> is {Status, T}, Return<void> is {Status}.
 //    Both are non-trivial, so HIDL methods return them via sret.
-//  - IMapper 4.0 vtable: RefBase virtuals (dtor x2, onFirstRef,
-//    onLastStrongRef, onIncStrongAttempted, onLastWeakRef), then 7
-//    IBase virtuals, then IMapper methods in .hal order. Slot check
-//    against libui Gralloc4Mapper call sites: createDescriptor=13,
-//    importBuffer=14, freeBuffer=15, validateBufferSize=16,
-//    getTransportSize=17, lock=18, unlock=19, isSupported=22.
-//    (notifySyspropsChanged/unlinkToDeath/debug are non-virtual in
-//    IBase, which is why only 7 IBase slots precede IMapper.)
+//  - IMapper 4.0 vtable (fix9, proven against guest libhidlbase /
+//    mapper@4.0 / libui disassembly + vtable relocations): IBase
+//    inherits RefBase VIRTUALLY, so RefBase virtuals live in a
+//    secondary vtable and the primary vtable is:
+//      0 isRemote, 1 interfaceChain, 2 debug, 3 interfaceDescriptor,
+//      4 getHashChain, 5 setHALInstrumentation, 6 linkToDeath,
+//      7 ping, 8 getDebugInfo, 9 notifySyspropsChanged,
+//      10 unlinkToDeath, 11/12 ~IBase, 13 createDescriptor,
+//      14 importBuffer, 15 freeBuffer, 16 validateBufferSize,
+//      17 getTransportSize, 18 lock, 19 unlock, 20 flushLockedBuffer,
+//      21 rereadLockedBuffer, 22 isSupported, 23 get, 24 set,
+//      25 getFromBufferDescriptorInfo, 26 listSupportedMetadataTypes,
+//      27 dumpBuffer, 28 dumpBuffers, 29 getReservedRegion.
+//    The earlier non-virtual-RefBase layout put ~FakeMapper at
+//    slot 0/1, so canCastInterface's interfaceChain call (slot 1)
+//    invoked the deleting destructor -> SIGSEGV after
+//    HIDL_FETCH_IMapper (fix8 on-device). Virtual-base offset is
+//    read by guest sp<> incStrong from vtable[-24]; declaring the
+//    virtual inheritance makes the compiler emit it correctly.
+//    IBase non-virtual part is 24 bytes (vptr + 2 members, matching
+//    QtiMapper ctor zeroing +8/+16 with RefBase vbase after).
 #pragma once
 
 #include <cstdint>
@@ -186,6 +199,15 @@ public:
 
 }  // namespace hardware
 
+namespace hardware {
+// Real mangling: android::hardware::hidl_death_recipient.
+class hidl_death_recipient : public virtual RefBase {
+public:
+    virtual void serviceDied(uint64_t cookie);
+    virtual ~hidl_death_recipient();
+};
+}  // namespace hardware
+
 namespace hidl::base::V1_0 {
 
 struct DebugInfo {
@@ -195,27 +217,36 @@ struct DebugInfo {
     int32_t pad;
 };
 
-class hidl_death_recipient : public RefBase {
+// Order is load-bearing (see header comment): isRemote first,
+// destructor AFTER the IBase methods (slots 11/12), RefBase as a
+// virtual base so its virtuals go to the secondary vtable.
+class IBase : public virtual RefBase {
 public:
-    ~hidl_death_recipient() override;
-    virtual void serviceDied(uint64_t cookie);
-};
-
-class IBase : public RefBase {
-public:
-    ~IBase() override;
+    virtual bool isRemote() const { return false; }
     virtual hardware::Return<void> interfaceChain(
             std::function<void(const hardware::hidl_vec<hardware::hidl_string>&)> cb) = 0;
+    virtual hardware::Return<void> debug(
+            const hardware::hidl_handle& fd,
+            const hardware::hidl_vec<hardware::hidl_string>& options) = 0;
     virtual hardware::Return<void> interfaceDescriptor(
             std::function<void(const hardware::hidl_string&)> cb) = 0;
     virtual hardware::Return<void> getHashChain(
             std::function<void(const hardware::hidl_vec<hardware::hidl_array<uint8_t, 32>>&)> cb) = 0;
     virtual hardware::Return<void> setHALInstrumentation() = 0;
-    virtual hardware::Return<bool> linkToDeath(const sp<hidl_death_recipient>& recipient,
-                                               uint64_t cookie) = 0;
+    virtual hardware::Return<bool> linkToDeath(
+            const sp<hardware::hidl_death_recipient>& recipient,
+            uint64_t cookie) = 0;
     virtual hardware::Return<void> ping() = 0;
     virtual hardware::Return<void> getDebugInfo(
             std::function<void(const DebugInfo&)> cb) = 0;
+    virtual hardware::Return<void> notifySyspropsChanged() = 0;
+    virtual hardware::Return<bool> unlinkToDeath(
+            const sp<hardware::hidl_death_recipient>& recipient) = 0;
+    virtual ~IBase();
+private:
+    // IBase members in the real generated header (cached-binder /
+    // instrumentation state); only the size/offsets matter here.
+    void* mPad[2] = {nullptr, nullptr};
 };
 
 }  // namespace hidl::base::V1_0

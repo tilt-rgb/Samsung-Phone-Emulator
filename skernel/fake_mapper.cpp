@@ -20,16 +20,18 @@ using namespace android::hardware;
 using namespace android::hardware::graphics::mapper::V4_0;
 using android::hidl::base::V1_0::DebugInfo;
 using android::hidl::base::V1_0::IBase;
-using android::hidl::base::V1_0::hidl_death_recipient;
+using android::hardware::hidl_death_recipient;
 
 // Base destructors are inline in the real generated headers; define
 // them here so our derived vtables resolve.
 namespace android {
 IBinder::~IBinder() {}
-namespace hidl::base::V1_0 {
-IBase::~IBase() {}
+namespace hardware {
 hidl_death_recipient::~hidl_death_recipient() {}
 void hidl_death_recipient::serviceDied(uint64_t) {}
+}  // namespace hardware
+namespace hidl::base::V1_0 {
+IBase::~IBase() {}
 }  // namespace hidl::base::V1_0
 namespace hardware::graphics::mapper::V4_0 {
 IMapper::~IMapper() {}
@@ -37,6 +39,15 @@ IMapper::~IMapper() {}
 }  // namespace android
 
 namespace {
+
+// Diagnostic log (P5a SIGSEGV hunt): stderr + explicit fflush so the
+// last mapper call before a crash is visible in the captured output.
+#define MLOG(...)                                       \
+    do {                                                \
+        fprintf(stderr, "skernel-mapper: " __VA_ARGS__); \
+        fputc('\n', stderr);                            \
+        fflush(stderr);                                 \
+    } while (0)
 
 constexpr int kMagic = 0x534b4742;  // 'SKGB'
 constexpr int kNumInts = 10;
@@ -99,41 +110,75 @@ bool isStandard(const IMapper::MetadataType& t) {
 
 class FakeMapper : public IMapper {
 public:
-    // IBase
+    FakeMapper() { MLOG("FakeMapper ctor this=%p", (void*)this); }
+    ~FakeMapper() override { MLOG("FakeMapper dtor this=%p", (void*)this); }
+
+    // IBase (slot order in guest_abi.h; log every entry so a crash
+    // between HIDL_FETCH and importBuffer names the exact call)
+    bool isRemote() const override {
+        MLOG("isRemote -> false");
+        return false;
+    }
     Return<void> interfaceChain(
             std::function<void(const hidl_vec<hidl_string>&)> cb) override {
+        MLOG("interfaceChain enter");
         hidl_vec<hidl_string> chain;
         chain.resize(2);
         chain[0] = hidl_string("android.hardware.graphics.mapper@4.0::IMapper");
         chain[1] = hidl_string("android.hidl.base@1.0::IBase");
         cb(chain);
+        MLOG("interfaceChain cb done");
+        return Return<void>();
+    }
+    Return<void> debug(const hidl_handle&,
+                       const hidl_vec<hidl_string>&) override {
+        MLOG("debug enter");
         return Return<void>();
     }
     Return<void> interfaceDescriptor(
             std::function<void(const hidl_string&)> cb) override {
+        MLOG("interfaceDescriptor enter");
         cb(hidl_string("android.hardware.graphics.mapper@4.0::IMapper"));
         return Return<void>();
     }
     Return<void> getHashChain(
             std::function<void(const hidl_vec<hidl_array<uint8_t, 32>>&)> cb) override {
+        MLOG("getHashChain enter");
         cb(hidl_vec<hidl_array<uint8_t, 32>>());
         return Return<void>();
     }
-    Return<void> setHALInstrumentation() override { return Return<void>(); }
+    Return<void> setHALInstrumentation() override {
+        MLOG("setHALInstrumentation enter");
+        return Return<void>();
+    }
     Return<bool> linkToDeath(const sp<hidl_death_recipient>&, uint64_t) override {
+        MLOG("linkToDeath enter");
         return Return<bool>(true);
     }
-    Return<void> ping() override { return Return<void>(); }
+    Return<void> ping() override {
+        MLOG("ping enter");
+        return Return<void>();
+    }
     Return<void> getDebugInfo(std::function<void(const DebugInfo&)> cb) override {
+        MLOG("getDebugInfo enter");
         DebugInfo info{getpid(), 0, 1, 0};
         cb(info);
         return Return<void>();
+    }
+    Return<void> notifySyspropsChanged() override {
+        MLOG("notifySyspropsChanged enter");
+        return Return<void>();
+    }
+    Return<bool> unlinkToDeath(const sp<hidl_death_recipient>&) override {
+        MLOG("unlinkToDeath enter");
+        return Return<bool>(true);
     }
 
     // IMapper
     Return<void> createDescriptor(
             const BufferDescriptorInfo& d,
             std::function<void(Error, const hidl_vec<uint8_t>&)> cb) override {
+        MLOG("createDescriptor enter");
         // Descriptor = raw fields; our allocator path is unused in
         // P5a (supervisor allocates), this only needs to round-trip
         // through getFromBufferDescriptorInfo-shaped callers.
@@ -152,11 +197,12 @@ public:
 
     Return<void> importBuffer(const hidl_handle& rawHandle,
                               std::function<void(Error, void*)> cb) override {
+        MLOG("importBuffer enter");
         const native_handle_t* raw = rawHandle.getNativeHandle();
         if (!raw || raw->numFds < 1 || raw->numInts < kNumInts ||
             raw->data[1] != kMagic) {
-            fprintf(stderr, "skernel-mapper: importBuffer bad handle "
-                            "numFds=%d numInts=%d magic=%#x\n",
+            MLOG("importBuffer bad handle "
+                 "numFds=%d numInts=%d magic=%#x",
                     raw ? raw->numFds : -1, raw ? raw->numInts : -1,
                     raw && raw->numInts > 0 ? raw->data[1] : 0);
             cb(Error::BAD_BUFFER, nullptr);
@@ -192,8 +238,7 @@ public:
             cb(Error::NO_RESOURCES, nullptr);
             return Return<void>();
         }
-        fprintf(stderr, "skernel-mapper: importBuffer %ux%u stride=%u "
-                        "fmt=%d fd=%d map=%p\n",
+        MLOG("importBuffer %ux%u stride=%u fmt=%d fd=%d map=%p",
                 imp->width, imp->height, imp->stride, imp->format,
                 imp->data[0], imp->map);
         cb(Error::NONE, imp);
@@ -202,6 +247,7 @@ public:
 
     Return<void> freeBuffer(void* buffer,
                             std::function<void(Error)> cb) override {
+        MLOG("freeBuffer enter");
         Imported* imp = asImported(buffer);
         if (!imp) { cb(Error::BAD_BUFFER); return Return<void>(); }
         if (imp->map) munmap(imp->map, imp->size);
@@ -214,6 +260,8 @@ public:
     Return<Error> validateBufferSize(void* buffer,
                                      const BufferDescriptorInfo& d,
                                      uint32_t stride) override {
+        MLOG("validateBufferSize enter %ux%u stride=%u", d.width,
+             d.height, stride);
         Imported* imp = asImported(buffer);
         if (!imp) return Return<Error>(Error::BAD_BUFFER);
         if (d.width != imp->width || d.height != imp->height ||
@@ -225,6 +273,7 @@ public:
     Return<void> getTransportSize(
             void* buffer,
             std::function<void(Error, uint32_t, uint32_t)> cb) override {
+        MLOG("getTransportSize enter");
         if (!asImported(buffer)) {
             cb(Error::BAD_BUFFER, 0, 0);
             return Return<void>();
@@ -236,6 +285,8 @@ public:
     Return<void> lock(void* buffer, uint64_t, const Rect& r,
                       const hidl_handle& acquireFence,
                       std::function<void(Error, void*)> cb) override {
+        MLOG("lock enter rect left=%d top=%d w=%d h=%d", r.left, r.top,
+             r.width, r.height);
         Imported* imp = asImported(buffer);
         if (!imp || !imp->map) {
             cb(Error::BAD_BUFFER, nullptr);
@@ -254,23 +305,27 @@ public:
     Return<void> unlock(
             void* buffer,
             std::function<void(Error, const hidl_handle&)> cb) override {
+        MLOG("unlock enter");
         cb(asImported(buffer) ? Error::NONE : Error::BAD_BUFFER, hidl_handle());
         return Return<void>();
     }
     Return<void> flushLockedBuffer(
             void* buffer,
             std::function<void(Error, const hidl_handle&)> cb) override {
+        MLOG("flushLockedBuffer enter");
         cb(asImported(buffer) ? Error::NONE : Error::BAD_BUFFER, hidl_handle());
         return Return<void>();
     }
     Return<void> rereadLockedBuffer(
             void* buffer, std::function<void(Error)> cb) override {
+        MLOG("rereadLockedBuffer enter");
         cb(asImported(buffer) ? Error::NONE : Error::BAD_BUFFER);
         return Return<void>();
     }
     Return<void> isSupported(
             const BufferDescriptorInfo&,
             std::function<void(Error, bool)> cb) override {
+        MLOG("isSupported enter");
         cb(Error::NONE, true);
         return Return<void>();
     }
@@ -375,7 +430,6 @@ public:
 }  // namespace
 
 extern "C" IMapper* HIDL_FETCH_IMapper(const char* name) {
-    fprintf(stderr, "skernel-mapper: HIDL_FETCH_IMapper(%s)\n",
-            name ? name : "(null)");
+    MLOG("HIDL_FETCH_IMapper(%s)", name ? name : "(null)");
     return new FakeMapper();
 }
