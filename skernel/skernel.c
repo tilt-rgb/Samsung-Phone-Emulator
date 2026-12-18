@@ -2231,6 +2231,22 @@ struct binder_fd_object {
     uint32_t pad;
     uint64_t cookie;
 };
+/* Kernel UAPI binder_buffer_object (HIDL Parcel writeBuffer /
+ * writeEmbeddedBuffer). buffer points into the SENDER's address
+ * space; the kernel copies length bytes to the receiver and
+ * rewrites buffer, and for HAS_PARENT also rewrites the pointer
+ * field at parent_offset inside the parent object's copy. The
+ * shim must do the same: delivering the sender VA verbatim made
+ * hwservicemanager dereference a client pointer and SIGSEGV. */
+struct binder_buffer_object {
+    uint32_t type;
+    uint32_t flags;
+    uint64_t buffer;
+    uint64_t length;
+    uint64_t parent;
+    uint64_t parent_offset;
+};
+#define BINDER_BUFFER_FLAG_HAS_PARENT 0x01U
 
 #define BINDER_WRITE_READ IOC(3, 'b', 1, sizeof(struct binder_write_read))
 /* Ioctl numbers audited against kernel UAPI binder.h: argument
@@ -2725,6 +2741,122 @@ static void barena_free(struct bproc *p, uint64_t guest_ptr) {
         if (a->offset == off) a->used = 0;
 }
 
+/* Sender-side copies of BINDER_TYPE_PTR buffers, prepared before
+ * arena allocation and written into the receiver's arena beside
+ * the parcel (fix8). extra = aligned bytes the copies need. */
+struct binder_ptr_copy {
+    size_t obj_index; /* index into txn offsets */
+    size_t obj_off;   /* offset of the object in txn data */
+    struct binder_buffer_object obj;
+    uint64_t sender_buffer;
+    unsigned char *buf;
+    size_t len;
+    size_t rel; /* offset within the arena allocation */
+};
+static void binder_ptr_copies_free(struct binder_ptr_copy *copies,
+                                   size_t n) {
+    if (!copies) return;
+    for (size_t i = 0; i < n; i++) free(copies[i].buf);
+    free(copies);
+}
+static int binder_ptr_copies_prepare(struct btxn *txn,
+                                     struct binder_ptr_copy **out,
+                                     size_t *nout, size_t *extra) {
+    *out = NULL; *nout = 0; *extra = 0;
+    size_t noff = txn->offsets_size / sizeof(uint64_t);
+    if (!noff || txn->pre_transformed || txn->from_tgid <= 0)
+        return 0;
+    struct binder_ptr_copy *copies = calloc(noff, sizeof(*copies));
+    if (!copies) return -1;
+    size_t n = 0;
+    for (size_t i = 0; i < noff; i++) {
+        uint64_t off = txn->offsets[i];
+        if (off + 4 > txn->data_size) continue;
+        uint32_t type;
+        memcpy(&type, txn->data + off, 4);
+        if (type != BINDER_TYPE_PTR) continue;
+        if (off + sizeof(struct binder_buffer_object) >
+                txn->data_size)
+            goto fail;
+        struct binder_ptr_copy *c = &copies[n];
+        c->obj_index = i;
+        c->obj_off = (size_t)off;
+        memcpy(&c->obj, txn->data + off, sizeof(c->obj));
+        c->sender_buffer = c->obj.buffer;
+        if (c->obj.length > 1024 * 1024) goto fail;
+        c->len = (size_t)c->obj.length;
+        c->buf = malloc(c->len ? c->len : 1);
+        if (!c->buf) goto fail;
+        n++; /* count before read so fail path frees buf */
+        if (c->len &&
+            child_read(txn->from_tgid, (uintptr_t)c->obj.buffer,
+                       c->buf, c->len) != (ssize_t)c->len)
+            goto fail;
+        *extra += (c->len + 7) & ~(size_t)7;
+    }
+    *out = copies; *nout = n;
+    return 0;
+fail:
+    binder_ptr_copies_free(copies, n);
+    return -1;
+}
+/* Assign arena addresses to prepared copies, patch the objects in
+ * txn data to point at the copies, and patch each embedded
+ * object's pointer field inside its parent copy. base_rel is the
+ * allocation-relative offset where the copies start. */
+static void binder_ptr_copies_assign(struct btxn *txn,
+                                     struct binder_ptr_copy *copies,
+                                     size_t n, uintptr_t arena_base,
+                                     size_t base_rel) {
+    size_t rel = base_rel;
+    for (size_t i = 0; i < n; i++) {
+        copies[i].rel = rel;
+        rel += (copies[i].len + 7) & ~(size_t)7;
+        copies[i].obj.buffer = arena_base + copies[i].rel;
+        memcpy(txn->data + copies[i].obj_off, &copies[i].obj,
+               sizeof(copies[i].obj));
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (!(copies[i].obj.flags & BINDER_BUFFER_FLAG_HAS_PARENT))
+            continue;
+        for (size_t j = 0; j < n; j++) {
+            if (copies[j].obj_index != copies[i].obj.parent)
+                continue;
+            uint64_t poff = copies[i].obj.parent_offset;
+            if (poff + 8 <= copies[j].len) {
+                uint64_t addr = arena_base + copies[i].rel;
+                memcpy(copies[j].buf + poff, &addr, 8);
+            }
+            break;
+        }
+    }
+}
+static void binder_ptr_copies_restore(struct btxn *txn,
+                                      struct binder_ptr_copy *copies,
+                                      size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        copies[i].obj.buffer = copies[i].sender_buffer;
+        memcpy(txn->data + copies[i].obj_off, &copies[i].obj,
+               sizeof(copies[i].obj));
+    }
+}
+/* Last resort when a PTR buffer cannot be copied: never deliver
+ * the sender's VA to another process. */
+static void binder_ptr_zero_objects(struct btxn *txn) {
+    size_t noff = txn->offsets_size / sizeof(uint64_t);
+    for (size_t i = 0; i < noff; i++) {
+        uint64_t off = txn->offsets[i];
+        if (off + sizeof(struct binder_buffer_object) >
+                txn->data_size)
+            continue;
+        struct binder_buffer_object o;
+        memcpy(&o, txn->data + off, sizeof(o));
+        if (o.type != BINDER_TYPE_PTR) continue;
+        o.buffer = 0;
+        memcpy(txn->data + off, &o, sizeof(o));
+    }
+}
+
 /* Get or create receiver handle for node. On first creation, queue
  * BR_INCREFS/BR_ACQUIRE to the owner like the kernel does. */
 static uint32_t bhandle_for(struct bproc *p, struct bnode *node) {
@@ -2877,25 +3009,60 @@ static size_t binder_build_txn_cmd(int nfd, struct bwaiter *w,
     const char *ctxstr = txn->secctx[0] ? txn->secctx
                                         : FAKE_SELINUX_CONTEXT;
     size_t ctxlen = strlen(ctxstr) + 1;
-    size_t total = txn->data_size + txn->offsets_size +
-                   (secctx ? ctxlen : 0);
+    /* HIDL BINDER_TYPE_PTR buffers live outside the parcel in the
+     * sender; copy them into the receiver arena like the kernel
+     * (fix8). Same-process delivery keeps the sender pointers. */
+    struct binder_ptr_copy *ptrs = NULL;
+    size_t nptrs = 0, ptr_extra = 0;
+    if (to->tgid != txn->from_tgid &&
+        binder_ptr_copies_prepare(txn, &ptrs, &nptrs,
+                                  &ptr_extra) < 0) {
+        fprintf(g_log, "  binder: PTR buffer copy failed code=%u "
+                "%d -> %d, zeroing objects\n",
+                txn->code, txn->from_tgid, to->tgid);
+        binder_ptr_zero_objects(txn);
+        ptrs = NULL; nptrs = 0; ptr_extra = 0;
+    }
+    size_t base = txn->data_size + txn->offsets_size +
+                  (secctx ? ctxlen : 0);
+    size_t ptr_base = (base + 7) & ~(size_t)7;
+    size_t total = ptr_base + ptr_extra;
     size_t aoff = barena_alloc(to, total ? total : 8);
     if (aoff == (size_t)-1) {
         fprintf(g_log, "  binder: arena exhausted for pid %d\n", to->tgid);
+        binder_ptr_copies_free(ptrs, nptrs);
         return 0;
     }
     uintptr_t buf_addr = g_binder_arena + aoff;
+    if (nptrs)
+        binder_ptr_copies_assign(txn, ptrs, nptrs, buf_addr,
+                                 ptr_base);
     if (txn->data_size &&
-        child_write(to->tgid, buf_addr, txn->data, txn->data_size) < 0)
+        child_write(to->tgid, buf_addr, txn->data, txn->data_size) < 0) {
+        binder_ptr_copies_restore(txn, ptrs, nptrs);
+        binder_ptr_copies_free(ptrs, nptrs);
         return 0;
+    }
     if (txn->offsets_size &&
         child_write(to->tgid, buf_addr + txn->data_size, txn->offsets,
-                    txn->offsets_size) < 0)
+                    txn->offsets_size) < 0) {
+        binder_ptr_copies_restore(txn, ptrs, nptrs);
+        binder_ptr_copies_free(ptrs, nptrs);
         return 0;
+    }
     if (secctx)
         child_write(to->tgid,
                     buf_addr + txn->data_size + txn->offsets_size,
                     ctxstr, ctxlen);
+    for (size_t i = 0; i < nptrs; i++)
+        if (ptrs[i].len)
+            child_write(to->tgid, buf_addr + ptrs[i].rel,
+                        ptrs[i].buf, ptrs[i].len);
+    if (nptrs)
+        fprintf(g_log, "  binder: copied %zu PTR buffers (%zu bytes) "
+                "%d -> %d\n", nptrs, ptr_extra, txn->from_tgid,
+                to->tgid);
+    binder_ptr_copies_free(ptrs, nptrs);
     uint32_t br = txn->is_reply ? BR_REPLY
                   : secctx      ? BR_TRANSACTION_SEC_CTX
                                 : BR_TRANSACTION;
@@ -3871,47 +4038,159 @@ reply:
     bproc_queue_txn(from, reply);
 }
 
-/* HIDL IServiceManager (hwbinder handle 0) fallback, fix7.
- * Guest libhidlbase proof (SM-S911B): BpHwServiceManager
- * _hidl_getTransport transacts code 3, _hidl_registerPassthrough
- * Client code 8, both sync (flags 0); request = interface token +
- * two hidl_string (16B struct + embedded bytes); reply =
- * hardware::Status (i32 exception, 0 = ok) then, for getTransport,
- * writeUint8 transport (EMPTY=0, HWBINDER=1, PASSTHROUGH=2).
- * Real hwservicemanager claims domain 1 and sets ready=true but
- * segfaults (exit 139) before answering, so libgui never dlopens
- * the fake mapper. Controlled fallback: supervisor answers only
- * getTransport/registerPassthroughClient for the graphics mapper;
- * everything else still routes to the real hwservicemanager. */
-static int hw_scan_strings(const unsigned char *data, size_t size,
-                           char *name, size_t name_cap,
-                           char *inst, size_t inst_cap) {
-    name[0] = inst[0] = 0;
-    int found = 0;
+/* HIDL IServiceManager (hwbinder handle 0) fallback, fix7/8.
+ * Guest libhidlbase proof (SM-S911B disassembly): BpHwService
+ * Manager _hidl_getTransport transacts code 3 and _hidl_register
+ * PassthroughClient code 8, sync with TF_ACCEPT_FDS (flags 0x10
+ * on device). Request parcel for mapper/default is 204 bytes:
+ *   [0,44)    writeInterfaceToken: raw C string
+ *             "android.hidl.manager@1.0::IServiceManager" + NUL,
+ *             padded to 4 (hardware::Parcel, not String16)
+ *   [44,84)   binder_buffer_object: writeBuffer(&hidl_string,16)
+ *   [84,124)  binder_buffer_object HAS_PARENT parent=0 poff=0:
+ *             writeEmbeddedBuffer(name chars, size+1)
+ *   [124,164) binder_buffer_object: writeBuffer(&hidl_string,16)
+ *   [164,204) binder_buffer_object HAS_PARENT parent=2 poff=0:
+ *             writeEmbeddedBuffer(instance chars, size+1)
+ * The hidl_string structs and their chars live OUTSIDE the parcel
+ * in the sender (object.buffer is a sender VA); fix7 scanned only
+ * the 204 inline bytes, found no name, and routed to the real
+ * hwservicemanager, which then dereferenced sender VAs and
+ * segfaulted. Fix8 reads the pointed buffers from the sender and
+ * also copies PTR buffers into the receiver arena on delivery.
+ * Reply = hardware::Status (i32 exception, 0 = ok) then, for
+ * getTransport, writeUint8 transport (EMPTY=0, HWBINDER=1,
+ * PASSTHROUGH=2). Controlled fallback: supervisor answers only
+ * getTransport/registerPassthroughClient for the graphics mapper
+ * default instance; everything else routes to hwservicemanager. */
+#define HW_MAPPER_FQNAME \
+    "android.hardware.graphics.mapper@4.0::IMapper"
+static void hw_note_string(const char *s, char *name, size_t name_cap,
+                           char *inst, size_t inst_cap,
+                           int *exact, int *is_default) {
+    if (strstr(s, HW_MAPPER_FQNAME)) *exact = 1;
+    if (!strcmp(s, "default")) *is_default = 1;
+    if (strstr(s, "::") && !name[0] &&
+        !strstr(s, "IServiceManager"))
+        snprintf(name, name_cap, "%s", s);
+    else if (name[0] && !inst[0] && !strstr(s, "::"))
+        snprintf(inst, inst_cap, "%s", s);
+}
+static void hw_scan_strings(const unsigned char *data, size_t size,
+                            char *name, size_t name_cap,
+                            char *inst, size_t inst_cap,
+                            int *exact, int *is_default) {
     size_t i = 0;
     while (i < size) {
         if (data[i] < 0x21 || data[i] > 0x7e) { i++; continue; }
         size_t j = i;
         while (j < size && data[j] >= 0x21 && data[j] <= 0x7e) j++;
         size_t len = j - i;
-        if (len >= 4 && j < size && data[j] == 0) {
+        if (len >= 4 && (j == size || data[j] == 0)) {
             char buf[192];
-            if (len >= sizeof(buf)) len = sizeof(buf) - 1;
-            memcpy(buf, data + i, len);
-            buf[len] = 0;
-            if (strstr(buf, "::") && !name[0] &&
-                !strstr(buf, "IServiceManager")) {
-                snprintf(name, name_cap, "%s", buf);
-                found++;
-            } else if (name[0] && !inst[0] &&
-                       !strstr(buf, "::")) {
-                snprintf(inst, inst_cap, "%s", buf);
-                found++;
-            }
+            size_t n = len >= sizeof(buf) ? sizeof(buf) - 1 : len;
+            memcpy(buf, data + i, n);
+            buf[n] = 0;
+            hw_note_string(buf, name, name_cap, inst, inst_cap,
+                           exact, is_default);
         }
         i = j;
     }
-    return found;
+}
+/* Parse name/instance from inline bytes plus every PTR buffer
+ * pointed to by the parcel objects (read from the sender).
+ * summary gets a compact object map for the DIAG photo, e.g.
+ * "44:P16/0 84:P46/1p0+0 124:P16/0 164:P8/1p2+0". */
+static void hw_parse_strings(pid_t from_tid, struct btxn *txn,
+                             char *name, size_t name_cap,
+                             char *inst, size_t inst_cap,
+                             int *exact, int *is_default,
+                             char *summary, size_t summary_cap) {
+    name[0] = inst[0] = 0;
+    *exact = *is_default = 0;
+    if (summary_cap) summary[0] = 0;
+    hw_scan_strings(txn->data, txn->data_size, name, name_cap,
+                    inst, inst_cap, exact, is_default);
+    size_t noff = txn->offsets_size / sizeof(uint64_t);
+    size_t used = 0;
+    for (size_t i = 0; i < noff; i++) {
+        uint64_t off = txn->offsets[i];
+        char ent[64];
+        if (off + 4 > txn->data_size) {
+            snprintf(ent, sizeof(ent), "%s%llu:bad",
+                     used ? " " : "", (unsigned long long)off);
+        } else {
+            uint32_t type;
+            memcpy(&type, txn->data + off, 4);
+            if (type != BINDER_TYPE_PTR ||
+                off + sizeof(struct binder_buffer_object) >
+                    txn->data_size) {
+                snprintf(ent, sizeof(ent), "%s%llu:t%08x",
+                         used ? " " : "",
+                         (unsigned long long)off, type);
+            } else {
+                struct binder_buffer_object o;
+                memcpy(&o, txn->data + off, sizeof(o));
+                if (o.flags & BINDER_BUFFER_FLAG_HAS_PARENT)
+                    snprintf(ent, sizeof(ent),
+                             "%s%llu:P%llu/%up%llu+%llu",
+                             used ? " " : "",
+                             (unsigned long long)off,
+                             (unsigned long long)o.length, o.flags,
+                             (unsigned long long)o.parent,
+                             (unsigned long long)o.parent_offset);
+                else
+                    snprintf(ent, sizeof(ent), "%s%llu:P%llu/%u",
+                             used ? " " : "",
+                             (unsigned long long)off,
+                             (unsigned long long)o.length, o.flags);
+                size_t cap = o.length > 8192 ? 8192
+                                             : (size_t)o.length;
+                unsigned char *buf = malloc(cap ? cap : 1);
+                if (buf && cap &&
+                    child_read(from_tid, (uintptr_t)o.buffer, buf,
+                               cap) == (ssize_t)cap) {
+                    hw_scan_strings(buf, cap, name, name_cap,
+                                    inst, inst_cap, exact,
+                                    is_default);
+                    /* Parent object = hidl_string struct
+                     * {char *mBuffer; u32 mSize; bool mOwns}:
+                     * follow it too, in case the embedded
+                     * object is absent or unreadable. */
+                    if (!(o.flags &
+                          BINDER_BUFFER_FLAG_HAS_PARENT) &&
+                        o.length == 16 && cap == 16) {
+                        uint64_t chars;
+                        uint32_t sz;
+                        memcpy(&chars, buf, 8);
+                        memcpy(&sz, buf + 8, 4);
+                        if (chars && sz < 512) {
+                            char sbuf[512];
+                            size_t want = sz + 1;
+                            if (child_read(from_tid,
+                                           (uintptr_t)chars,
+                                           sbuf, want) ==
+                                    (ssize_t)want) {
+                                sbuf[sz] = 0;
+                                hw_note_string(sbuf, name, name_cap,
+                                               inst, inst_cap,
+                                               exact, is_default);
+                            }
+                        }
+                    }
+                } else if (cap) {
+                    size_t el = strlen(ent);
+                    snprintf(ent + el, sizeof(ent) - el, "!read");
+                }
+                free(buf);
+            }
+        }
+        size_t el = strlen(ent);
+        if (used + el + 1 <= summary_cap) {
+            memcpy(summary + used, ent, el + 1);
+            used += el;
+        }
+    }
 }
 
 static void hw_reply_status(struct bproc *from, struct btxn *txn,
@@ -3987,20 +4266,29 @@ static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
             binder_proc_died(nfd, g_ctx_mgr[from->domain]);
         pid_t mgr = g_ctx_mgr[from->domain];
         if (from->domain == 1) {
-            char hwname[192], hwinst[96];
-            hw_scan_strings(txn->data, txn->data_size,
-                            hwname, sizeof(hwname),
-                            hwinst, sizeof(hwinst));
+            char hwname[192], hwinst[96], hwobjs[256];
+            int hwexact = 0, hwdefault = 0;
+            hw_parse_strings(from_tid, txn,
+                             hwname, sizeof(hwname),
+                             hwinst, sizeof(hwinst),
+                             &hwexact, &hwdefault,
+                             hwobjs, sizeof(hwobjs));
             fprintf(stderr, "hw: txn code=%u flags=%x from=%d "
-                    "name=%s inst=%s mgr=%d data=%zu\n",
+                    "name=%s inst=%s mgr=%d data=%zu objs=[%s] "
+                    "exact=%d default=%d\n",
                     tr->code, tr->flags, from->tgid,
                     hwname[0] ? hwname : "?", hwinst[0] ? hwinst : "?",
-                    mgr, txn->data_size);
+                    mgr, txn->data_size, hwobjs, hwexact, hwdefault);
             fprintf(g_log, "  hw: txn code=%u from=%d name=%s "
-                    "inst=%s mgr=%d\n", tr->code, from->tgid,
-                    hwname, hwinst, mgr);
+                    "inst=%s mgr=%d objs=[%s]\n", tr->code, from->tgid,
+                    hwname, hwinst, mgr, hwobjs);
+            /* Fallback even if structural parse only found the
+             * exact fqname + "default" in a pointed buffer; this
+             * transaction must not reach hwservicemanager. */
             if ((tr->code == 3 || tr->code == 8) &&
-                strstr(hwname, "graphics.mapper")) {
+                (hwexact || strstr(hwname, "graphics.mapper")) &&
+                (hwdefault || !hwinst[0] ||
+                 !strcmp(hwinst, "default"))) {
                 fprintf(stderr, "hw: %s(%s/%s) -> %s "
                         "(supervisor fallback)\n",
                         tr->code == 3 ? "getTransport"
