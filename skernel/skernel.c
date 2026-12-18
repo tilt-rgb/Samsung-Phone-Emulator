@@ -3036,6 +3036,13 @@ static int32_t parcel_rd_i32(struct parcel_rd *r) {
     r->pos += 4;
     return v;
 }
+static int64_t parcel_rd_i64(struct parcel_rd *r) {
+    if (r->pos + 8 > r->size) return 0;
+    int64_t v;
+    memcpy(&v, r->data + r->pos, 8);
+    r->pos += 8;
+    return v;
+}
 static int parcel_rd_string16(struct parcel_rd *r, char *out, size_t cap) {
     int32_t len = parcel_rd_i32(r);
     if (len < 0) { out[0] = 0; return -1; }
@@ -3405,8 +3412,15 @@ static void binder_registry_txn(int nfd, struct bproc *from,
  *    setAsyncMode=+16, getNextFrameNumber=+17,
  *    setSharedBufferMode=+18, setAutoRefresh=+19,
  *    setDequeueTimeout=+20, getLastQueuedBuffer=+21,
- *    getUniqueId=+22. dequeue args (w,h,format,usage) and replies
- *    (slot, fence-nonnull[,fence], status); requestBuffer reply
+ *    getUniqueId=+22. dequeue args (w,h,format,usage u64,
+ *    getFrameTimestamps bool) and replies (slot, Fence flattenable,
+ *    bufferAge u64, [FrameEventHistoryDelta flattenable if bool],
+ *    status) -- verified against guest libgui
+ *    BpGraphicBufferProducer::dequeueBuffer disassembly (P5a:
+ *    writing (slot,0,status) made Parcel::read(Flattenable) see
+ *    flattenedLen=0 < Fence minFlattenedSize=4 -> BAD_VALUE -22,
+ *    Surface::lock rc=-22 before requestBuffer/mapper).
+ *    requestBuffer reply
  *    (nonnull, GraphicBuffer flattenable, status); connect/
  *    queueBuffer reply (QueueBufferOutput flattenable, status)
  *    follow BpGraphicBufferProducer.
@@ -3639,6 +3653,9 @@ static void binder_virt_txn(struct bproc *from, struct bnode *node,
         switch (txn->code) {
         case 1: { /* requestBuffer(slot) */
             int32_t slot = parcel_rd_i32(&r);
+            fprintf(g_log, "  sf: requestBuffer slot=%d -> %s\n", slot,
+                    (slot >= 0 && slot < 4 &&
+                     v->slots[slot].memfd >= 0) ? "GB01+memfd" : "null");
             if (slot < 0 || slot >= 4 || v->slots[slot].memfd < 0) {
                 parcel_wr_i32(&w, 0); /* nonNull=false */
                 parcel_wr_i32(&w, 0);
@@ -3669,11 +3686,12 @@ static void binder_virt_txn(struct bproc *from, struct bnode *node,
             parcel_wr_i32(&w, 0); /* status */
             break;
         }
-        case 2: { /* dequeueBuffer(w,h,format,usage) */
+        case 2: { /* dequeueBuffer(w,h,format,usage,getTimestamps) */
             uint32_t bw = (uint32_t)parcel_rd_i32(&r);
             uint32_t bh = (uint32_t)parcel_rd_i32(&r);
             int32_t fmt = parcel_rd_i32(&r);
-            (void)parcel_rd_i32(&r); /* usage */
+            uint64_t usage = (uint64_t)parcel_rd_i64(&r);
+            int32_t get_ts = parcel_rd_i32(&r);
             if (bw && bh && bw <= 4096 && bh <= 4096) {
                 v->w = bw; v->h = bh;
                 if (fmt) v->format = (uint32_t)fmt;
@@ -3694,8 +3712,18 @@ static void binder_virt_txn(struct bproc *from, struct bnode *node,
                 sl->memfd = memfd_create("skernel-gralloc",
                                          MFD_CLOEXEC);
                 if (sl->memfd < 0 || ftruncate(sl->memfd, need) < 0) {
+                    /* Bp reads fence/age/[delta] even for slot=-1 */
                     parcel_wr_i32(&w, -1);
-                    parcel_wr_i32(&w, 0);
+                    parcel_wr_i32(&w, 4); /* fence flattenedLen */
+                    parcel_wr_i32(&w, 0); /* fence fdCount */
+                    parcel_wr_i32(&w, 0); /* fence hasFd=false */
+                    parcel_wr_i64(&w, 0); /* bufferAge */
+                    if (get_ts) {
+                        static const uint8_t delta[28] = { 0 };
+                        parcel_wr_i32(&w, 28);
+                        parcel_wr_i32(&w, 0);
+                        parcel_wr_bytes(&w, delta, sizeof(delta));
+                    }
                     parcel_wr_i32(&w, -12);
                     break;
                 }
@@ -3705,10 +3733,25 @@ static void binder_virt_txn(struct bproc *from, struct bnode *node,
                 if (sl->map == MAP_FAILED) sl->map = NULL;
             }
             sl->state = 1;
-            fprintf(g_log, "  sf: dequeueBuffer %ux%u fmt=%d -> "
-                    "slot %d (memfd)\n", v->w, v->h, fmt, slot);
+            fprintf(g_log, "  sf: dequeueBuffer req %ux%u fmt=%d "
+                    "usage=%#llx ts=%d -> slot %d %ux%u realloc=%d\n",
+                    bw, bh, fmt, (unsigned long long)usage, get_ts,
+                    slot, v->w, v->h, realloced);
             parcel_wr_i32(&w, slot);
-            parcel_wr_i32(&w, 0); /* fence nonNull=false */
+            /* Fence flattenable: len=4, fdCount=0, hasFd=0
+             * (supervisor buffers are ready immediately). */
+            parcel_wr_i32(&w, 4);
+            parcel_wr_i32(&w, 0);
+            parcel_wr_i32(&w, 0);
+            parcel_wr_i64(&w, 0); /* bufferAge */
+            if (get_ts) {
+                /* Empty FrameEventHistoryDelta flattenable:
+                 * minFlattenedSize=28 (24B header + count u32=0). */
+                static const uint8_t delta[28] = { 0 };
+                parcel_wr_i32(&w, 28);
+                parcel_wr_i32(&w, 0);
+                parcel_wr_bytes(&w, delta, sizeof(delta));
+            }
             /* status: BUFFER_NEEDS_REALLOCATION (1<<0) when the
              * slot was (re)allocated; real libgui Surface only
              * requestBuffers then, raw frame_test always does. */
@@ -3761,10 +3804,14 @@ static void binder_virt_txn(struct bproc *from, struct bnode *node,
             parcel_wr_i32(&w, 0);
             parcel_wr_i32(&w, 0);
             break;
-        case 9: /* connect(listener?, api, controlledByApp) */
+        case 9: { /* connect(listener, api, controlledByApp) */
+            r.pos += 28; /* flat binder object + stability word */
+            int32_t api = parcel_rd_i32(&r);
+            fprintf(g_log, "  sf: connect api=%d -> ok\n", api);
             parcel_wr_queue_output(&w, v, 0);
             parcel_wr_i32(&w, 0);
             break;
+        }
         case 10: /* disconnect(api) */
         case 12: /* allocateBuffers: no-op, dequeue allocates */
         case 13: /* allowAllocation */

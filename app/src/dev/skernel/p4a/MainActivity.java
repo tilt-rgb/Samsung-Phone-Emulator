@@ -225,7 +225,9 @@ public class MainActivity extends Activity {
      */
     private void printDiagSummary(String captured, int rc) {
         java.util.regex.Pattern pat = java.util.regex.Pattern.compile(
-                "libgui|mapper|fatal|signal|abort|exit=",
+                "libgui|mapper|fatal|signal|abort|exit="
+                        + "|sf: (dequeue|request|connect|query|virt|IGBP)"
+                        + "|guestlog",
                 java.util.regex.Pattern.CASE_INSENSITIVE);
         java.util.ArrayList<String> hits = new java.util.ArrayList<String>();
         for (String line : captured.split("\\n")) {

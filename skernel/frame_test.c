@@ -126,26 +126,33 @@ int main(int argc, char **argv) {
     void *maps[4] = { 0, 0, 0, 0 };
     int map_fd[4] = { -1, -1, -1, -1 };
     for (int frame = 0; frame < frames; frame++) {
-        /* dequeueBuffer(w,h,format=1 RGBA_8888,usage), code 2 */
+        /* dequeueBuffer(w,h,format=1,usage u64,getTimestamps=0),
+         * code 2 -- exact BpGraphicBufferProducer shape (P5a) */
         memset(&in, 0, sizeof(in));
         p_token(&in, "android.gui.IGraphicBufferProducer");
         p_i32(&in, width);
         p_i32(&in, height);
         p_i32(&in, 1);
-        p_i32(&in, 0x33);
+        p_i32(&in, 0x33); /* usage lo */
+        p_i32(&in, 0);    /* usage hi */
+        p_i32(&in, 0);    /* getFrameTimestamps=false */
         rc = transact(gbp, 2, &in, &reply, 0);
         if (rc != 0) { printf("FRAME-TEST FAIL dequeue rc=%d\n", rc); return 1; }
         r = (struct reader){ reply.data, reply.size, 0 };
         int32_t slot = r_i32(&r);
-        int32_t fence_nonnull = r_i32(&r);
+        int32_t fence_len = r_i32(&r);   /* Fence flattenable */
+        int32_t fence_fds = r_i32(&r);
+        int32_t fence_hasfd = r_i32(&r);
+        (void)r_i32(&r); (void)r_i32(&r); /* bufferAge u64 */
         int32_t status = r_i32(&r);
         /* status may carry BUFFER_NEEDS_REALLOCATION (1<<0) */
-        if (slot < 0 || slot >= 4 || (status & ~1) != 0) {
-            printf("FRAME-TEST FAIL dequeue slot=%d status=%d\n",
-                   slot, status);
+        if (slot < 0 || slot >= 4 || (status & ~1) != 0 ||
+            fence_len != 4 || fence_fds != 0 || fence_hasfd != 0) {
+            printf("FRAME-TEST FAIL dequeue slot=%d status=%d "
+                   "fence len=%d fds=%d hasfd=%d\n",
+                   slot, status, fence_len, fence_fds, fence_hasfd);
             return 1;
         }
-        (void)fence_nonnull;
         if (!maps[slot]) {
             /* requestBuffer(slot), code 1 -> GB01 + memfd */
             memset(&in, 0, sizeof(in));
