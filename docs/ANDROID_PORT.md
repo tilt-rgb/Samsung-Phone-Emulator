@@ -127,9 +127,39 @@ bring-up vehicle before any APK UI exists.
   import, disk management.
 - [ ] **M5 — Vulkan GPU backend** and MediaCodec host video.
 
+## Target host: Motorola Edge 70, 8 GB RAM
+
+The intended host is a Motorola Edge 70 (Snapdragon 7 Gen 4, 1× Cortex-A720
+@ 2.8 GHz + 4× A720 @ 2.4 GHz + 3× Cortex-A520, Adreno 722, Android 16,
+UFS 3.1) in the 8 GB RAM variant. Assessment:
+
+- **CPU**: arm64 with modern cores, so a KVM backend runs guest code
+  natively; expect well below Snapdragon 8 Gen 2 speed and thermal limits
+  from the thin chassis under sustained 8-vCPU load. Guest-visible ID
+  registers/feature differences vs SM8550 are handled by the existing
+  sysreg trapping.
+- **RAM is the tight constraint**: 8 GB total cannot hold an 8 GiB guest
+  plus host Android. Guest RAM is `mmap(MAP_NORESERVE)`, so allocation is
+  overcommitted and only touched pages count, but the One UI working set
+  plus host system will exceed physical RAM. The plan is a reduced guest
+  (`--ram` is already configurable upstream; try 4–5 GiB first and check
+  the DTB memory-bank patching and Samsung low-memory behavior), zram/swap
+  headroom, and running the emulator protected from the host LMK
+  (root, `oom_score_adj`). "RAM Boost" style virtual RAM is swap, not
+  physical memory, and does not change this math.
+- **KVM access**: to be verified on the device (`/dev/kvm` presence,
+  kernel config, virtualization feature). Motorola has an official
+  bootloader-unlock program for eligible retail models, which would make
+  the root + SELinux-policy route for `/dev/kvm` possible; whether this
+  unit is eligible/unlocked/rooted is still to confirm. Unlocking wipes
+  the device and affects warranty/Play Integrity, so it is a deliberate
+  decision, not a default step.
+- **Storage**: 256 GB UFS 3.1 is enough for firmware inputs plus the guest
+  disk image, with room to spare if the image is kept sparse.
+
 ## Open questions for the host device
 
-- Which exact phone will host this (SoC, RAM, rooted?, custom kernel?),
-  and does it expose `/dev/kvm`?
+- Does the Edge 70 expose `/dev/kvm`, and is the bootloader already
+  unlocked / the device rooted?
 - Is a headless adb-driven binary acceptable for M1–M3, with the APK UI
   only at M4?
