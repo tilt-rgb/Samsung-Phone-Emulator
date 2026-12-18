@@ -1592,7 +1592,8 @@ struct tracee {
     pid_t tgid;
     char cwd[PATH_MAX];
     char exe[PATH_MAX];
-    struct { int fd; int kind; int domain; char path[PATH_MAX];
+    struct { int fd; int kind; int domain; int nonblock;
+             char path[PATH_MAX];
              char selinux_resp[256]; } fds[MAX_TRACEE_FDS];
     int nfds;
     struct tracee *next;
@@ -1746,6 +1747,26 @@ static int tracee_fd_kind(struct tracee *t, int fd, int *domain) {
     }
     if (domain) *domain = found_domain;
     return found;
+}
+/* O_NONBLOCK is per file description, not per process: a looper
+ * thread opening /dev/binder O_NONBLOCK must not make the main
+ * thread's blocking WRITE_READ return EAGAIN (binder_test
+ * affinity probe caught exactly that). */
+static int tracee_fd_nonblock(struct tracee *t, int fd) {
+    for (struct tracee *s = g_tracees; s; s = s->next) {
+        if (s->tgid != t->tgid) continue;
+        for (int i = 0; i < s->nfds; i++)
+            if (s->fds[i].fd == fd && s->fds[i].kind == FDK_BINDER)
+                return s->fds[i].nonblock;
+    }
+    return 0;
+}
+static void tracee_set_fd_nonblock(struct tracee *t, int fd, int nb) {
+    for (struct tracee *s = g_tracees; s; s = s->next) {
+        if (s->tgid != t->tgid) continue;
+        for (int i = 0; i < s->nfds; i++)
+            if (s->fds[i].fd == fd) s->fds[i].nonblock = nb;
+    }
 }
 static void tracee_forget_fd(struct tracee *t, int fd) {
     for (struct tracee *s = g_tracees; s; s = s->next) {
@@ -2019,6 +2040,7 @@ static void addfd_respond_kind(int nfd, struct seccomp_notif *req,
         respond(nfd, req, 0, -errno, 0);
     } else if (guest_abs) {
         tracee_record_fd_kind(t, r, guest_abs, kind, domain);
+        tracee_set_fd_nonblock(t, r, !!(flags & O_NONBLOCK));
     }
     close(fd);
 }
@@ -2145,9 +2167,9 @@ struct binder_fd_object {
 #define BC_INCREFS_DONE IOC(IOC_WRITE, 'c', 8, sizeof(struct binder_ptr_cookie))
 #define BC_ACQUIRE_DONE IOC(IOC_WRITE, 'c', 9, sizeof(struct binder_ptr_cookie))
 #define BC_ATTEMPT_ACQUIRE IOC(IOC_WRITE, 'c', 10, sizeof(struct binder_pri_desc))
-#define BC_REGISTER_LOOPER IOC(IOC_WRITE, 'c', 11, 0)
-#define BC_ENTER_LOOPER IOC(IOC_WRITE, 'c', 12, 0)
-#define BC_EXIT_LOOPER IOC(IOC_WRITE, 'c', 13, 0)
+#define BC_REGISTER_LOOPER IOC(IOC_NONE, 'c', 11, 0) /* _IO */
+#define BC_ENTER_LOOPER IOC(IOC_NONE, 'c', 12, 0) /* _IO */
+#define BC_EXIT_LOOPER IOC(IOC_NONE, 'c', 13, 0) /* _IO */
 #define BC_REQUEST_DEATH_NOTIFICATION \
     IOC(IOC_WRITE, 'c', 14, sizeof(struct binder_ptr_cookie))
 #define BC_CLEAR_DEATH_NOTIFICATION \
@@ -2157,26 +2179,26 @@ struct binder_fd_object {
 #define BC_REPLY_SG IOC(IOC_WRITE, 'c', 18, sizeof(struct binder_txn_data) + 8)
 
 #define BR_ERROR IOC(IOC_READ, 'r', 0, 4)
-#define BR_OK IOC(IOC_READ, 'r', 1, 0)
+#define BR_OK IOC(IOC_NONE, 'r', 1, 0) /* _IO */
 #define BR_TRANSACTION IOC(IOC_READ, 'r', 2, sizeof(struct binder_txn_data))
 #define BR_REPLY IOC(IOC_READ, 'r', 3, sizeof(struct binder_txn_data))
 #define BR_ACQUIRE_RESULT IOC(IOC_READ, 'r', 4, 4)
-#define BR_DEAD_REPLY IOC(IOC_READ, 'r', 5, 0)
-#define BR_TRANSACTION_COMPLETE IOC(IOC_READ, 'r', 6, 0)
+#define BR_DEAD_REPLY IOC(IOC_NONE, 'r', 5, 0) /* _IO */
+#define BR_TRANSACTION_COMPLETE IOC(IOC_NONE, 'r', 6, 0) /* _IO */
 #define BR_INCREFS IOC(IOC_READ, 'r', 7, sizeof(struct binder_ptr_cookie))
 #define BR_ACQUIRE IOC(IOC_READ, 'r', 8, sizeof(struct binder_ptr_cookie))
 #define BR_RELEASE IOC(IOC_READ, 'r', 9, sizeof(struct binder_ptr_cookie))
 #define BR_DECREFS IOC(IOC_READ, 'r', 10, sizeof(struct binder_ptr_cookie))
-#define BR_ATTEMPT_ACQUIRE IOC(IOC_READ, 'r', 11, sizeof(struct binder_pri_desc))
-#define BR_NOOP IOC(IOC_READ, 'r', 12, 0)
-#define BR_SPAWN_LOOPER IOC(IOC_READ, 'r', 13, 0)
-#define BR_FINISHED IOC(IOC_READ, 'r', 14, 0)
+#define BR_ATTEMPT_ACQUIRE IOC(IOC_READ, 'r', 11, 24) /* pri_ptr_cookie */
+#define BR_NOOP IOC(IOC_NONE, 'r', 12, 0) /* _IO */
+#define BR_SPAWN_LOOPER IOC(IOC_NONE, 'r', 13, 0) /* _IO */
+#define BR_FINISHED IOC(IOC_NONE, 'r', 14, 0) /* _IO */
 #define BR_DEAD_BINDER IOC(IOC_READ, 'r', 15, 8)
 #define BR_CLEAR_DEATH_NOTIFICATION_DONE IOC(IOC_READ, 'r', 16, 8)
-#define BR_FAILED_REPLY IOC(IOC_READ, 'r', 17, 0)
-#define BR_FROZEN_REPLY IOC(IOC_READ, 'r', 18, 0)
+#define BR_FAILED_REPLY IOC(IOC_NONE, 'r', 17, 0) /* _IO */
+#define BR_FROZEN_REPLY IOC(IOC_NONE, 'r', 18, 0) /* _IO */
 #define BR_TRANSACTION_SEC_CTX \
-    IOC(IOC_READ, 'r', 20, sizeof(struct binder_txn_data) + 8)
+    IOC(IOC_READ, 'r', 2, sizeof(struct binder_txn_data) + 8)
 #define FLAT_BINDER_FLAG_TXN_SECURITY_CTX 0x1000U
 
 #define BINDER_TYPE_BINDER 0x73622a85U
@@ -2233,6 +2255,16 @@ struct btxn {
 struct bcmd {
     unsigned char *buf;
     size_t len;
+    /* 0 = any thread (proc todo: INCREFS/ACQUIRE/DEAD_BINDER...,
+     * which libbinder executeCommand handles). Nonzero = only that
+     * tid (thread todo: TRANSACTION_COMPLETE/REPLY-family results
+     * of a BC_TRANSACTION/BC_REPLY/BC_ATTEMPT_ACQUIRE sent by that
+     * thread). Delivering a COMPLETE to a looper thread in
+     * getAndExecuteCommand is fatal: executeCommand does not handle
+     * it -> "*** BAD COMMAND -2147454458" + looper abort (device,
+     * service list/check). Kernel keeps these on the sending
+     * thread's todo list; so do we. */
+    pid_t target_tid;
     struct bcmd *next;
 };
 struct barena_alloc {
@@ -2367,19 +2399,25 @@ static void binder_update_readiness(struct bproc *p) {
         binder_drain(p);
 }
 
-static void bproc_queue_cmd(struct bproc *p, const void *buf, size_t len) {
+static void bproc_queue_cmd_tid(struct bproc *p, const void *buf,
+                                size_t len, pid_t target_tid) {
     struct bcmd *c = malloc(sizeof(*c));
     c->buf = malloc(len);
     memcpy(c->buf, buf, len);
     c->len = len;
+    c->target_tid = target_tid;
     c->next = NULL;
     if (p->cmd_tail) p->cmd_tail->next = c;
     else p->cmd_head = c;
     p->cmd_tail = c;
     binder_signal(p);
 }
-static void bproc_queue_simple(struct bproc *p, uint32_t br) {
-    bproc_queue_cmd(p, &br, 4);
+static void bproc_queue_cmd(struct bproc *p, const void *buf, size_t len) {
+    bproc_queue_cmd_tid(p, buf, len, 0);
+}
+static void bproc_queue_simple_tid(struct bproc *p, uint32_t br,
+                                   pid_t target_tid) {
+    bproc_queue_cmd_tid(p, &br, 4, target_tid);
 }
 static void bproc_queue_ptr_cookie(struct bproc *p, uint32_t br,
                                    uint64_t ptr, uint64_t cookie) {
@@ -2435,7 +2473,7 @@ static size_t br_cmd_len(uint32_t br) {
     case BR_DECREFS:
         return 4 + sizeof(struct binder_ptr_cookie);
     case BR_ATTEMPT_ACQUIRE:
-        return 4 + sizeof(struct binder_pri_desc);
+        return 4 + 24; /* binder_pri_ptr_cookie */
     case BR_ERROR: case BR_ACQUIRE_RESULT:
         return 8;
     case BR_DEAD_BINDER: case BR_CLEAR_DEATH_NOTIFICATION_DONE:
@@ -2461,6 +2499,71 @@ static void binder_log_br_stream(pid_t tid, const unsigned char *buf,
     }
     if (pos != len) fprintf(g_log, " [pos %zu != len]", pos);
     fprintf(g_log, "\n");
+}
+
+/* Queue a generated BR stream (flush read_size=0, or overflow)
+ * split into individual commands, each pinned to the sending tid:
+ * these are results of that thread's write side, so no other
+ * thread may ever read them. */
+static void bproc_queue_br_stream_tid(struct bproc *p,
+                                      const unsigned char *buf,
+                                      size_t len, pid_t tid) {
+    size_t pos = 0;
+    while (pos + 4 <= len) {
+        uint32_t br;
+        memcpy(&br, buf + pos, 4);
+        size_t n = br_cmd_len(br);
+        if (n == 0 || pos + n > len) n = len - pos;
+        bproc_queue_cmd_tid(p, buf + pos, n, tid);
+        pos += n;
+    }
+}
+
+/* Append queued cmds deliverable to tid (target 0 or tid) to out,
+ * skipping cmds pinned to other threads, whole commands only.
+ * Returns bytes appended. */
+static size_t binder_collect_cmds(struct bproc *p, pid_t tid,
+                                  unsigned char *out, size_t cap) {
+    size_t used = 0;
+    struct bcmd **pp = &p->cmd_head;
+    while (*pp) {
+        struct bcmd *c = *pp;
+        if ((c->target_tid == 0 || c->target_tid == tid) &&
+            used + c->len <= cap) {
+            memcpy(out + used, c->buf, c->len);
+            used += c->len;
+            *pp = c->next;
+            free(c->buf);
+            free(c);
+        } else {
+            pp = &c->next;
+        }
+    }
+    p->cmd_tail = NULL;
+    for (struct bcmd *c = p->cmd_head; c; c = c->next)
+        p->cmd_tail = c;
+    return used;
+}
+static int binder_has_cmd_for(struct bproc *p, pid_t tid) {
+    for (struct bcmd *c = p->cmd_head; c; c = c->next)
+        if (c->target_tid == 0 || c->target_tid == tid) return 1;
+    return 0;
+}
+/* First queued txn deliverable to tid: replies only to their
+ * sender tid, incoming txns to any thread. Skips (does not block
+ * on) a reply pinned to another thread. */
+static struct btxn *binder_first_txn_for(struct bproc *p, pid_t tid) {
+    for (struct btxn *txn = p->queue_head; txn; txn = txn->next)
+        if (!txn->to_tid || txn->to_tid == tid) return txn;
+    return NULL;
+}
+static void binder_unlink_txn(struct bproc *p, struct btxn *txn) {
+    struct btxn **pp = &p->queue_head;
+    while (*pp && *pp != txn) pp = &(*pp)->next;
+    if (*pp) *pp = txn->next;
+    p->queue_tail = NULL;
+    for (struct btxn *t = p->queue_head; t; t = t->next)
+        p->queue_tail = t;
 }
 
 /* Arena allocator (supervisor-side bookkeeping per process). */
@@ -2684,24 +2787,35 @@ static void btxn_free(struct btxn *txn) {
     free(txn);
 }
 
-/* Wake one waiter of proc p if there is anything to deliver. */
+/* Wake one waiter of proc p if there is anything deliverable to
+ * it. Thread affinity (kernel todo semantics):
+ *  - reply txns and pinned cmds (COMPLETE etc.) only to their tid;
+ *  - incoming txns prefer a looper thread (getAndExecuteCommand),
+ *    else any waiting thread (nested txn in talkWithDriver);
+ *  - SPAWN_LOOPER only to a non-looper thread (talkWithDriver
+ *    spawns the pooled thread; executeCommand must not see it). */
 static void binder_try_deliver(int nfd, struct bproc *p) {
     if (!p || !p->alive) return;
     if (!p->cmd_head && !p->queue_head && !p->spawn_looper_pending)
         return;
-    /* pick waiter: reply-targeted first, then any */
     struct bwaiter *chosen = NULL;
+    int best = -1;
     for (struct bwaiter *w = g_bwaiters; w; w = w->next) {
         if (w->tgid != p->tgid || w->domain != p->domain) continue;
-        if (p->queue_head && p->queue_head->to_tid &&
-            w->tid != p->queue_head->to_tid)
-            continue;
-        chosen = w;
-        break;
+        int score = -1;
+        struct btxn *txn = binder_first_txn_for(p, w->tid);
+        if (txn && txn->to_tid == w->tid) score = 3; /* reply */
+        else if (binder_has_cmd_for(p, w->tid)) score = 2;
+        else if (txn && bthread_get(w->tid)->looper) score = 2;
+        else if (txn) score = 1;
+        else if (p->spawn_looper_pending &&
+                 !bthread_get(w->tid)->looper) score = 1;
+        if (score > best) { best = score; chosen = w; }
     }
     if (!chosen) {
-        /* Nobody waiting: ask for a looper thread next time a thread
-         * of this process reads, if it may spawn more. */
+        /* Nobody waiting who may take this work: ask for a looper
+         * thread next time a non-looper thread of this process
+         * reads, if it may spawn more. */
         if (p->queue_head && p->max_threads > p->looper_threads) {
             p->spawn_looper_pending = 1;
             binder_signal(p);
@@ -2710,30 +2824,22 @@ static void binder_try_deliver(int nfd, struct bproc *p) {
     }
     unsigned char *out = malloc(chosen->read_size ? chosen->read_size : 1);
     size_t used = 0;
-    if (p->spawn_looper_pending && used + 4 <= chosen->read_size) {
+    if (p->spawn_looper_pending && !bthread_get(chosen->tid)->looper &&
+        used + 4 <= chosen->read_size) {
         uint32_t br = BR_SPAWN_LOOPER;
         memcpy(out + used, &br, 4);
         used += 4;
         p->spawn_looper_pending = 0;
     }
-    while (p->cmd_head && used + p->cmd_head->len <= chosen->read_size) {
-        struct bcmd *c = p->cmd_head;
-        memcpy(out + used, c->buf, c->len);
-        used += c->len;
-        p->cmd_head = c->next;
-        if (!p->cmd_head) p->cmd_tail = NULL;
-        free(c->buf);
-        free(c);
-    }
-    if (p->queue_head &&
-        (!p->queue_head->to_tid || p->queue_head->to_tid == chosen->tid)) {
-        struct btxn *txn = p->queue_head;
+    used += binder_collect_cmds(p, chosen->tid, out + used,
+                                chosen->read_size - used);
+    struct btxn *txn = binder_first_txn_for(p, chosen->tid);
+    if (txn) {
         size_t n = binder_build_txn_cmd(nfd, chosen, p, txn, out + used,
                                         chosen->read_size - used);
         if (n > 0) {
             used += n;
-            p->queue_head = txn->next;
-            if (!p->queue_head) p->queue_tail = NULL;
+            binder_unlink_txn(p, txn);
             btxn_free(txn);
         }
     }
@@ -3127,7 +3233,14 @@ static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
             binder_proc_gone(g_ctx_mgr[from->domain]))
             binder_proc_died(nfd, g_ctx_mgr[from->domain]);
         pid_t mgr = g_ctx_mgr[from->domain];
-        if (mgr && mgr != from->tgid) {
+        if (mgr) {
+            /* Including mgr == sender: the context manager's own
+             * handle-0 transactions (addService("manager") shape)
+             * are delivered to its threadpool like the kernel,
+             * not answered by the supervisor registry. */
+            fprintf(g_log, "  binder: handle0 code=%u from %d routed "
+                    "to context manager %d\n", tr->code, from->tgid,
+                    mgr);
             struct bproc *to = bproc_get(mgr, from->domain, 0);
             if (!to || !to->alive) goto dead;
             txn->to_tgid = mgr;
@@ -3359,7 +3472,7 @@ static void binder_proc_died(int nfd, pid_t tgid) {
             if (from && from->alive) {
                 /* deliver as a cmd; thread waiting for reply reads it.
                  * If it is blocked in WRITE_READ, wake it. */
-                bproc_queue_simple(from, BR_DEAD_REPLY);
+                bproc_queue_simple_tid(from, BR_DEAD_REPLY, txn->from_tid);
                 binder_try_deliver(nfd, from);
             }
             btxn_free(txn);
@@ -3649,24 +3762,22 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
      * queued). Previously they were only appended when the write
      * generated nothing, splitting COMPLETE and REPLY across two
      * ioctls. */
-    if (wr.read_size > 0) {
-        if (p->spawn_looper_pending && rused + 4 <= (size_t)wr.read_size) {
+    if (wr.read_size > 0 && rused <= (size_t)wr.read_size) {
+        /* SPAWN_LOOPER only to a non-looper thread; pinned cmds
+         * (COMPLETE etc.) only to their sending tid -- a looper
+         * thread reading here (getAndExecuteCommand) must never
+         * receive another thread's COMPLETE. */
+        if (p->spawn_looper_pending &&
+            !bthread_get(req->pid)->looper &&
+            rused + 4 <= (size_t)wr.read_size) {
             uint32_t br = BR_SPAWN_LOOPER;
             memcpy(rbuf + rused, &br, 4);
             rused += 4;
             p->spawn_looper_pending = 0;
         }
-        while (p->cmd_head && rused + p->cmd_head->len <= (size_t)wr.read_size) {
-            struct bcmd *c = p->cmd_head;
-            memcpy(rbuf + rused, c->buf, c->len);
-            rused += c->len;
-            p->cmd_head = c->next;
-            if (!p->cmd_head) p->cmd_tail = NULL;
-            free(c->buf);
-            free(c);
-        }
-        if (p->queue_head &&
-            (!p->queue_head->to_tid || p->queue_head->to_tid == (pid_t)req->pid)) {
+        rused += binder_collect_cmds(p, req->pid, rbuf + rused,
+                                     (size_t)wr.read_size - rused);
+        if (binder_first_txn_for(p, req->pid)) {
             /* build via a temporary waiter shim for fd installation */
             struct bwaiter tmp;
             memset(&tmp, 0, sizeof(tmp));
@@ -3674,14 +3785,13 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
             tmp.tid = req->pid;
             tmp.tgid = t->tgid;
             tmp.domain = domain;
-            struct btxn *txn = p->queue_head;
+            struct btxn *txn = binder_first_txn_for(p, req->pid);
             size_t n = binder_build_txn_cmd(nfd, &tmp, p, txn,
                                             rbuf + rused,
                                             wr.read_size - rused);
             if (n > 0) {
                 rused += n;
-                p->queue_head = txn->next;
-                if (!p->queue_head) p->queue_tail = NULL;
+                binder_unlink_txn(p, txn);
                 btxn_free(txn);
             }
         }
@@ -3697,24 +3807,45 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
          * -2147454458 received from Binder driver" twice per
          * service client process on device. */
         if (rused > 0) {
-            bproc_queue_cmd(p, rbuf, rused);
+            bproc_queue_br_stream_tid(p, rbuf, rused, req->pid);
             fprintf(g_log, "  binder: read_size=0 flush by tid %d, "
-                    "%zu BR bytes queued\n", req->pid, rused);
+                    "%zu BR bytes queued for that tid\n",
+                    req->pid, rused);
         }
         wr.read_consumed = 0;
         child_write(req->pid, arg, &wr, sizeof(wr));
         free(rbuf);
         binder_update_readiness(p);
         respond(nfd, req, 0, 0, 0);
+        /* A sync txn sent via flush already queued its REPLY
+         * (registry) or will queue it (peer BC_REPLY): wake any
+         * waiter of this proc that may take queued work now.
+         * The sender itself reads next in talkWithDriver and
+         * picks up COMPLETE+REPLY via ride-along. */
+        binder_try_deliver(nfd, p);
         return;
     }
     if (rused > (size_t)wr.read_size) {
         /* Generated BRs overflow the guest read buffer: queue the
-         * excess whole for the next read instead of truncating a
-         * command mid-stream. */
-        bproc_queue_cmd(p, rbuf + wr.read_size,
-                        rused - (size_t)wr.read_size);
-        rused = (size_t)wr.read_size;
+         * excess whole commands (pinned to this tid) for its next
+         * read instead of splitting a command mid-stream at the
+         * read_size byte boundary. */
+        size_t pos = 0, fit = 0;
+        while (pos + 4 <= rused) {
+            uint32_t br;
+            memcpy(&br, rbuf + pos, 4);
+            size_t n = br_cmd_len(br);
+            if (n == 0 || pos + n > rused) n = rused - pos;
+            if (pos + n > (size_t)wr.read_size) break;
+            pos += n;
+            fit = pos;
+        }
+        if (fit == 0) fit = (size_t)wr.read_size; /* cannot happen:
+            smallest BR is 4 and read_size > 0 here; keep bytes */
+        if (fit < rused)
+            bproc_queue_br_stream_tid(p, rbuf + fit, rused - fit,
+                                      req->pid);
+        rused = fit;
     }
     if (rused > 0) {
         binder_log_br_stream(req->pid, rbuf, rused);
@@ -3727,7 +3858,7 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
         return;
     }
     free(rbuf);
-    if (p->nonblock) {
+    if (tracee_fd_nonblock(t, (int)req->data.args[0])) {
         wr.read_consumed = 0;
         child_write(req->pid, arg, &wr, sizeof(wr));
         binder_update_readiness(p);
@@ -3763,7 +3894,7 @@ static void handle_binder_ioctl(int nfd, struct seccomp_notif *req,
 static int binder_open_fd(struct tracee *t, int domain, int flags) {
     struct bproc *p = bproc_get(t->tgid, domain, 1);
     p->alive = 1;
-    p->nonblock = !!(flags & O_NONBLOCK);
+    (void)flags; /* O_NONBLOCK recorded per-fd by caller */
     if (p->event_fd < 0) {
         int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (fd < 0) return -errno;
@@ -3773,7 +3904,7 @@ static int binder_open_fd(struct tracee *t, int domain, int flags) {
     int fd = dup(p->event_fd);
     if (fd < 0) return -errno;
     fprintf(g_log, "  binder: open domain %d by %d%s\n", domain,
-            t->tgid, p->nonblock ? " (nonblock)" : "");
+            t->tgid, (flags & O_NONBLOCK) ? " (nonblock)" : "");
     return fd;
 }
 
@@ -4311,8 +4442,21 @@ static void logdw_sink_drain(void) {
         if (n < 4) continue;
         uint16_t hdr_size;
         memcpy(&hdr_size, buf + 2, 2);
-        if (hdr_size < 20 || hdr_size >= n) hdr_size = 28;
-        if (hdr_size >= n) continue;
+        /* Two header shapes reach logdw: log_msg (28B, hdr_size
+         * field valid) and legacy logger_entry (20B, bytes 2-3 are
+         * padding). Guest liblog variants differ; servicemanager
+         * packets parsed at 28 landed mid-message (garbled tag).
+         * Pick the offset whose payload looks like prio+tag. */
+        if (hdr_size < 20 || hdr_size >= n) {
+            hdr_size = 0;
+            for (int cand = 28; cand >= 20; cand -= 8) {
+                if (cand >= n) continue;
+                unsigned char pr = buf[cand];
+                if (pr >= 2 && pr <= 7 && buf[cand + 1] >= 32 &&
+                    buf[cand + 1] < 127) { hdr_size = cand; break; }
+            }
+            if (!hdr_size) continue;
+        }
         int32_t pid = 0, tid = 0;
         memcpy(&pid, buf + 4, 4);
         memcpy(&tid, buf + 8, 4);
@@ -4889,16 +5033,19 @@ static int supervise(int nfd, pid_t initial) {
             if (kind != FDK_BINDER) {
                 respond_continue(nfd, &req);
             } else {
-                struct bproc *p = bproc_get(t->tgid, domain, 1);
                 if (req.data.args[1] == F_GETFL) {
                     respond(nfd, &req,
-                            O_RDWR | (p->nonblock ? O_NONBLOCK : 0),
+                            O_RDWR | (tracee_fd_nonblock(
+                                          t, (int)req.data.args[0])
+                                          ? O_NONBLOCK : 0),
                             0, 0);
                 } else {
-                    p->nonblock = !!(req.data.args[2] & O_NONBLOCK);
+                    int nb = !!(req.data.args[2] & O_NONBLOCK);
+                    tracee_set_fd_nonblock(t, (int)req.data.args[0],
+                                           nb);
                     fprintf(g_log, "  binder: fcntl F_SETFL domain %d "
-                            "nonblock=%d by %d\n", domain,
-                            p->nonblock, t->tgid);
+                            "nonblock=%d by %d\n", domain, nb,
+                            t->tgid);
                     respond(nfd, &req, 0, 0, 0);
                 }
             }

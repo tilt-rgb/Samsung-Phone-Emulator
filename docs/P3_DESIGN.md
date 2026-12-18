@@ -375,3 +375,40 @@ REPLY) and has a flush test: oneway ping with read_size=0 must
 report read_consumed=0 and deliver COMPLETE on the next read.
 VM: BINDER_TEST PASSED with strict validation. Expected on
 device: no BAD COMMAND, servicemanager claims, Found 1 services.
+
+On-device retest after that: spin gone, real servicemanager
+claimed the context manager and set servicemanager.ready=true,
+but clients still got one BAD COMMAND per registry list and
+Found 0, and transactions routed to the real servicemanager
+never got replies. The binder: log showed the threadpool's
+first write as "unknown BC 0x630c". Root cause, checked against
+the kernel UAPI header (linux/android/binder.h): payload-less
+BC/BR commands are _IO (direction 0), not _IOW/_IOR. We had the
+direction bits set on both sides, so binder_test passed while
+libbinder never matched BR_TRANSACTION_COMPLETE (ours
+0x80007206, real 0x7206) -- every transact aborted as BAD
+COMMAND -- and BC_ENTER_LOOPER (real 0x630c) was unknown, so
+the write parser stopped before the BC_REPLY queued after it
+and the servicemanager threadpool never replied. Also
+BR_TRANSACTION_SEC_CTX shares nr 2 with BR_TRANSACTION (larger
+size); ours was nr 20. All BC/BR encodings now match UAPI and
+binder_test asserts the exact _IO values.
+
+Same round, thread affinity: queued BRs are now pinned to the
+sending tid where the kernel keeps them on the thread todo list
+(TRANSACTION_COMPLETE/DEAD_REPLY and flush/overflow-generated
+BRs, split into whole commands); replies only to their sender
+tid without head-of-line blocking other txns; incoming txns
+prefer a looper thread; SPAWN_LOOPER only to a non-looper
+thread. A sync txn sent via flush now wakes waiters after
+queueing (registry REPLY was already queued; delivery is via
+ride-along on the sender's next read, COMPLETE+REPLY together).
+Context-manager self-transactions route to itself instead of
+the supervisor registry, and handle-0 routing is logged.
+O_NONBLOCK is per-fd, not per-process. Guestlog parsing tries
+both log_msg (28B) and legacy logger_entry (20B) header shapes.
+binder_test gained flush-sync and multithread looper-affinity
+tests. VM: BINDER_TEST PASSED. Expected on device: no BAD
+COMMAND, registry list Found 0 cleanly, then Found 1 services
+with manager: [android.os.IServiceManager] from the real
+servicemanager, Service manager: found, registry resumes.
