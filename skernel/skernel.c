@@ -5237,7 +5237,20 @@ static void logdw_sink_drain(void) {
             prio == 7 ? "F" : "?";
         fprintf(g_log, "  guestlog %s/%.*s (%d/%d): %.*s\n", pname,
                 (int)taglen, tag, pid, tid, (int)msglen, msg);
-        if (prio >= 5)
+        /* W/E/F always; INFO too for HAL-loading tags/messages --
+         * libhidl's "Passthrough lookup opened ..." and libvintf
+         * manifest notes are ALOGI and were invisible in the P5a
+         * mapper hunt (only the LOG_FATAL showed). */
+        char tagbuf[128], msgbuf[1024];
+        snprintf(tagbuf, sizeof(tagbuf), "%.*s", (int)taglen, tag);
+        snprintf(msgbuf, sizeof(msgbuf), "%.*s", (int)msglen, msg);
+        int hal_log = prio >= 4 &&
+            (strcasestr(tagbuf, "mapper") || strcasestr(tagbuf, "hidl") ||
+             strcasestr(tagbuf, "vintf") || strcasestr(tagbuf, "gralloc") ||
+             strcasestr(msgbuf, "passthrough") ||
+             strcasestr(msgbuf, "dlopen") || strcasestr(msgbuf, "mapper") ||
+             strcasestr(msgbuf, "manifest"));
+        if (prio >= 5 || hal_log)
             fprintf(stderr, "guestlog %s/%.*s (%d): %.*s\n", pname,
                     (int)taglen, tag, pid, (int)msglen, msg);
     }
@@ -6209,6 +6222,27 @@ static void props_init(void) {
     }
     if (!prop_get("ro.property_service.version"))
         prop_set("ro.property_service.version", "2", 1);
+    /* Bootloader SKU props: libvintf selects the device manifest as
+     * /vendor/etc/vintf/manifest_<sku>.xml (sku from
+     * ro.boot.product.vendor.sku / ro.boot.product.hardware.sku)
+     * and only then merges manifest/ fragments. The rootfs ships
+     * manifest_kalama.xml + fragments (mapper passthrough declared
+     * in a fragment) but no manifest.xml, and build.prop carries
+     * no ro.boot.* sku, so without this the device manifest is
+     * empty: HIDL getService sees transport EMPTY and returns
+     * null before any dlopen ("gralloc-mapper is missing", P5a
+     * fix3 on device). On real dm1q the bootloader sets the sku
+     * to the platform codename; synthesize it from
+     * ro.board.platform like init would expose it. */
+    {
+        const char *plat = prop_get("ro.board.platform");
+        if (plat && *plat) {
+            if (!prop_get("ro.boot.product.vendor.sku"))
+                prop_set("ro.boot.product.vendor.sku", plat, 1);
+            if (!prop_get("ro.boot.product.hardware.sku"))
+                prop_set("ro.boot.product.hardware.sku", plat, 1);
+        }
+    }
     /* libbinder's defaultServiceManager() blocks in
      * WaitForProperty("servicemanager.ready","true") logging
      * "Waited for servicemanager.ready..." until init/servicemanager

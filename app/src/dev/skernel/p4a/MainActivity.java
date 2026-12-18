@@ -213,7 +213,7 @@ public class MainActivity extends Activity {
                         + lastFrameSeq + ")"
                    : "P5A-RESULT FAIL (see output above; log=" + log5
                         + " frameSeq=" + lastFrameSeq + ")");
-        printDiagSummary(s5, rc5);
+        printDiagSummary(s5, rc5, log5);
         log("P4A hint: adb logcat -s P4A ; avc denials: adb logcat | grep -i avc");
     }
 
@@ -223,21 +223,40 @@ public class MainActivity extends Activity {
      * screenshot shows how far libgui_test got before a crash, with
      * no adb logcat needed. Notify spam is counted, not shown.
      */
-    private void printDiagSummary(String captured, int rc) {
+    private void printDiagSummary(String captured, int rc, File logFile) {
         java.util.regex.Pattern pat = java.util.regex.Pattern.compile(
                 "libgui|mapper|fatal|signal|abort|exit="
                         + "|sf: (dequeue|request|connect|query|virt|IGBP)"
-                        + "|guestlog",
+                        + "|guestlog|passthrough|dlopen|vintf|manifest",
                 java.util.regex.Pattern.CASE_INSENSITIVE);
         java.util.ArrayList<String> hits = new java.util.ArrayList<String>();
-        for (String line : captured.split("\\n")) {
+        // Supervisor sf:/guestlog lines go to the --log file, not
+        // stdout; merge both sources (stdout checkpoints first,
+        // then log-file lines not already seen). fix3 DIAG missed
+        // sf dequeue/request for exactly this reason.
+        java.util.HashSet<String> seen = new java.util.HashSet<String>();
+        for (String line : captured.split("\n")) {
             if (line.contains("skernel: notify #")) continue;
-            if (pat.matcher(line).find()) {
+            if (pat.matcher(line).find() && seen.add(line.trim())) {
                 hits.add(line.length() > 160
                         ? line.substring(0, 160) + "..." : line);
             }
         }
-        int from = Math.max(0, hits.size() - 25);
+        try {
+            String logText = new String(Files.readAllBytes(
+                    logFile.toPath()), StandardCharsets.UTF_8);
+            for (String line : logText.split("\n")) {
+                String t = line.trim();
+                if (t.contains("skernel: notify #")) continue;
+                if (pat.matcher(t).find() && seen.add(t)) {
+                    hits.add(t.length() > 160
+                            ? t.substring(0, 160) + "..." : t);
+                }
+            }
+        } catch (Throwable ignored) {
+            // log file unreadable: stdout hits still shown
+        }
+        int from = Math.max(0, hits.size() - 30);
         log("==== P5A-DIAG (skernel exit=" + rc + ", notify spam filtered="
                 + lastNotifySpam + ", showing last " + (hits.size() - from)
                 + "/" + hits.size() + " relevant lines) ====");
