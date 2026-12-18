@@ -92,3 +92,37 @@ Samsung animation on the SurfaceView, `P6-BOOTANIM PASS`,
 screenshot should name the blocker (allocator/mapper load,
 audio wait, layer_state parse desync, QMG/AndroidBitmap,
 or exit-prop handling).
+
+## P6 on-device result + fix1 (2026-12-18 evening)
+
+First device test: bootanimation alive 12s, no draw, screen
+stayed on the P5 gradient, `service.bootanim.exit=1` acked
+only (not in prop area) so it never exited, shell printed a
+weak alive-only PASS. Root causes/fixes:
+
+- Guest libgui `SurfaceComposerClient` resolves the composer
+  as **"SurfaceFlingerAIDL"**, while bootanimation main only
+  waits for legacy "SurfaceFlinger". The supervisor only
+  registered the legacy name, so SCC got null and no surface
+  was ever created. Fix: register both names on the same
+  virtual ISurfaceComposer node and intercept both in the
+  registry route.
+- Dynamic props (`service.bootanim.exit`,
+  `debug.sf.nobootanimation`, `boot.fps`, `boot.sfbootcomplete`,
+  `media.audio_policy`, `persist.sys.sf.hs_mode`,
+  `security.ode.cryptkeeper.status`, `vold.crypt.type`,
+  `ro.boot.quiescent`, `ro.crypto.state`) are pre-seeded in
+  the fixed prop trie (exit=0, nobootanimation=0, boot.fps=30),
+  so property_service setprop updates the area and getprop /
+  __system_property_get see the new values.
+- Dummy ok-reply `media.audio_policy` service registered so
+  `wait_for_audio_policy` proceeds immediately.
+- Diagnostics: BootAnimation guestlog INFO mirrored to
+  stderr, `sf: virt/setTransactionState/frame` mirrored,
+  hal-open mirrors .qmg/PowerOn/bootanimation/efs/chameleon,
+  app DIAG drops readlink/faccessat spam and includes
+  props/setprop/spin/binder registry lines.
+- PASS criterion: shell only reports ALIVE; app PASS
+  requires ALIVE + frame delta >= 10.
+- VM: frame_test PASS 90, binder_test PASSED (registry now
+  4 virtual services incl. SurfaceFlingerAIDL + audio dummy).

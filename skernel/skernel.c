@@ -3628,6 +3628,7 @@ static void binder_registry_txn(int nfd, struct bproc *from,
 #define VIRT_GBP 3
 #define VIRT_DISPLAY 4
 #define VIRT_HANDLE 5
+#define VIRT_DUMMY 6 /* generic ok-reply service (audio_policy) */
 #define VIRT_SF_SET_TRANSACTION_STATE 1000 /* legacy tag, TBD exact */
 
 struct vsurf_slot {
@@ -3673,6 +3674,16 @@ static void virt_sf_init(void) {
     s->node = sf->id;
     s->next = g_bservices;
     g_bservices = s;
+    /* Guest libgui SurfaceComposerClient resolves the composer
+     * as "SurfaceFlingerAIDL" (ISurfaceComposer), while
+     * bootanimation main only waits for legacy "SurfaceFlinger".
+     * Without this alias SCC gets null and bootanimation stays
+     * alive without ever creating a surface (P6 on device). */
+    struct bservice *sa = calloc(1, sizeof(*sa));
+    snprintf(sa->name, sizeof(sa->name), "SurfaceFlingerAIDL");
+    sa->node = sf->id;
+    sa->next = g_bservices;
+    g_bservices = sa;
     /* P5a shortcut: pre-created surface whose producer is directly
      * reachable as service "skernel.producer", so a real libgui
      * client can construct android::Surface on it without the
@@ -3687,6 +3698,15 @@ static void virt_sf_init(void) {
     for (int i = 0; i < 4; i++) v->slots[i].memfd = -1;
     v->next = g_vsurfs;
     g_vsurfs = v;
+    /* P6: bootanimation wait_for_audio_policy polls
+     * checkService("media.audio_policy") until timeout; a dummy
+     * ok-reply node lets it proceed to draw immediately. */
+    struct bnode *dummy = virt_node_new(VIRT_DUMMY);
+    struct bservice *a = calloc(1, sizeof(*a));
+    snprintf(a->name, sizeof(a->name), "media.audio_policy");
+    a->node = dummy->id;
+    a->next = g_bservices;
+    g_bservices = a;
     struct bservice *p = calloc(1, sizeof(*p));
     snprintf(p->name, sizeof(p->name), "skernel.producer");
     p->node = gbp->id;
@@ -3877,6 +3897,8 @@ static void sf_present_buffer(int fd, uint32_t w, uint32_t h,
     munmap(map, size);
     fprintf(g_log, "  sf: frame #%u %ux%u fmt=%d from %s -> %s\n",
             g_frame_seq, w, h, format, what, g_frame_file);
+    fprintf(stderr, "sf: frame #%u %ux%u fmt=%d from %s\n",
+            g_frame_seq, w, h, format, what);
 }
 
 /* --- layer_state_t skipping helpers (audit-proved order) --- */
@@ -4222,6 +4244,8 @@ static void sf_set_transaction_state(int nfd, struct parcel_rd *r,
     uint32_t layers = (uint32_t)parcel_rd_i32(r);
     fprintf(g_log, "  sf: setTransactionState layers=%u from %d\n",
             layers, from->tgid);
+    fprintf(stderr, "sf: setTransactionState layers=%u from %d\n",
+            layers, from->tgid);
     for (uint32_t i = 0; i < layers && i < 64; i++)
         sf_parse_layer_state(nfd, r, from);
     uint32_t displays = (uint32_t)parcel_rd_i32(r);
@@ -4258,6 +4282,8 @@ static void binder_virt_txn(int nfd, struct bproc *from,
     size_t install_offs[4] = { 0, 0, 0, 0 };
     int n_install = 0;
     fprintf(g_log, "  sf: virt kind=%d code=%u iface=%s from %d\n",
+            node->virt, txn->code, iface, from->tgid);
+    fprintf(stderr, "sf: virt kind=%d code=%u iface=%s from %d\n",
             node->virt, txn->code, iface, from->tgid);
     if (txn->code == PING_TRANSACTION) {
         /* empty reply */
@@ -4879,7 +4905,9 @@ static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
             parcel_rd_string16(&pr, ifc, sizeof(ifc));
             parcel_rd_string16(&pr, nm, sizeof(nm));
             if (!strcmp(nm, "SurfaceFlinger") ||
-                !strcmp(nm, "skernel.producer")) {
+                !strcmp(nm, "SurfaceFlingerAIDL") ||
+                !strcmp(nm, "skernel.producer") ||
+                !strcmp(nm, "media.audio_policy")) {
                 binder_registry_txn(nfd, from, txn);
                 btxn_free(txn);
                 uint32_t br = BR_TRANSACTION_COMPLETE;
@@ -5708,7 +5736,10 @@ static void handle_openat(int nfd, struct seccomp_notif *req,
     if (strstr(guest_abs, "vintf") || strstr(guest_abs, "manifest") ||
         strstr(guest_abs, "mapper") || strstr(guest_abs, "gralloc") ||
         strstr(guest_abs, "hwservice") || strstr(guest_abs, "selinux") ||
-        strstr(guest_abs, "/lib64/hw/") || strstr(guest_abs, "/lib/hw/"))
+        strstr(guest_abs, "/lib64/hw/") || strstr(guest_abs, "/lib/hw/") ||
+        strstr(guest_abs, ".qmg") || strstr(guest_abs, "PowerOn") ||
+        strstr(guest_abs, "bootanimation") || strstr(guest_abs, "/efs/") ||
+        strstr(guest_abs, "chameleon") || strstr(guest_abs, "/data/system/b2b"))
         fprintf(stderr, "skernel: hal-open %s -> %s\n", guest_abs,
                 fd < 0 ? strerror(saved) : "ok");
     if (fd < 0) {
@@ -5740,7 +5771,9 @@ static void handle_path_op(int nfd, struct seccomp_notif *req,
     if (strstr(guest_abs, "vintf") || strstr(guest_abs, "manifest") ||
         strstr(guest_abs, "mapper") || strstr(guest_abs, "gralloc") ||
         strstr(guest_abs, "hwservice") || strstr(guest_abs, "selinux") ||
-        strstr(guest_abs, "/lib64/hw/") || strstr(guest_abs, "/lib/hw/"))
+        strstr(guest_abs, "/lib64/hw/") || strstr(guest_abs, "/lib/hw/") ||
+        strstr(guest_abs, ".qmg") || strstr(guest_abs, "PowerOn") ||
+        strstr(guest_abs, "/efs/") || strstr(guest_abs, "chameleon"))
         fprintf(stderr, "skernel: hal-path %s %s pc=%d\n",
                 syscall_name(nr), guest_abs, (int)pc);
     /* /proc/self/exe|cwd readlink lies */
@@ -6217,7 +6250,12 @@ static void logdw_sink_drain(void) {
              strcasestr(msgbuf, "hwservicemanager") ||
              strcasestr(msgbuf, "waited") ||
              strcasestr(msgbuf, "could not") ||
-             strcasestr(msgbuf, "missing"));
+             strcasestr(msgbuf, "missing") ||
+             /* P6: bootanimation logs its whole state machine at
+              * INFO under BootAnimation; invisible in photo. */
+             strcasestr(tagbuf, "BootAnimation") ||
+             strcasestr(msgbuf, "BootAnimation") ||
+             strcasestr(msgbuf, "bootanim"));
         if (prio >= 5 || hal_log)
             fprintf(stderr, "guestlog %s/%.*s (%d): %.*s\n", pname,
                     (int)taglen, tag, pid, (int)msglen, msg);
@@ -7238,11 +7276,28 @@ static void props_init(void) {
         "init.svc.netd", "init.svc.audioserver",
         "init.svc.cameraserver", "init.svc.media",
         "init.svc.keystore2", "init.svc.gatekeeperd",
-        "sys.init.perf_lsm_hooks", "skernel.test", NULL
+        "sys.init.perf_lsm_hooks", "skernel.test",
+        /* P6 bootanimation: dynamic props it polls/sets. Without
+         * pre-seeding, property_service could only ack setprop
+         * (trie fixed at startup) and getprop stayed empty, so
+         * service.bootanim.exit=1 was never observed on device. */
+        "service.bootanim.exit", "debug.sf.nobootanimation",
+        "boot.fps", "boot.sfbootcomplete", "media.audio_policy",
+        "persist.sys.sf.hs_mode", "security.ode.cryptkeeper.status",
+        "vold.crypt.type", "ro.boot.quiescent", "ro.crypto.state",
+        NULL
     };
     for (int i = 0; runtime_props[i]; i++)
         if (!prop_get(runtime_props[i]))
             prop_set(runtime_props[i], "", 1);
+    /* Initial values bootanimation expects at start (init would
+     * have set these; p6-test setprops them too, now stored). */
+    if (!prop_get("service.bootanim.exit")[0])
+        prop_set("service.bootanim.exit", "0", 1);
+    if (!prop_get("debug.sf.nobootanimation")[0])
+        prop_set("debug.sf.nobootanimation", "0", 1);
+    if (!prop_get("boot.fps")[0])
+        prop_set("boot.fps", "30", 1);
     if (g_nprops == 0) {
         fprintf(stderr, "skernel: no guest properties found in rootfs\n");
         return;

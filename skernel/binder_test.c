@@ -1258,7 +1258,7 @@ int main(int argc, char **argv) {
     /* P4b/P5a: supervisor pre-registers virtual SurfaceFlinger and
      * skernel.producer, so the resumed registry lists exactly
      * those two services. */
-    CHECK(rc == 0 && count == 2 && sf_found && producer_found,
+    CHECK(rc == 0 && count == 4 && sf_found && producer_found,
           "registry resumes after claimer death count=%d sf=%d "
           "producer=%d", count, sf_found, producer_found);
     /* property_service v2 setprop (supervisor fake init socket);

@@ -234,7 +234,7 @@ public class MainActivity extends Activity {
         log("P6A skernel exit=" + rc6);
         String s6 = captured6.toString();
         int frames6 = lastFrameSeq - seqBefore6;
-        boolean p6pass = s6.contains("P6-BOOTANIM PASS")
+        boolean p6pass = s6.contains("P6-BOOTANIM ALIVE")
                 && frames6 >= 10;
         log(p6pass ? "P6A-RESULT PASS (Samsung bootanimation on "
                         + "SurfaceView, frames=" + frames6
@@ -260,7 +260,7 @@ public class MainActivity extends Activity {
                         + "|sku |check exit|rootfs-version|hwservicemanager"
                         + "|transport|waited|could not|missing|killed"
                         + "|hw: |context manager|killed by signal"
-                        + "|BootAnimation|bootanim|qmg|QMG|P6-|sf: (layerState|bufferData|setTransactionState|frame #|getDynamicDisplayInfo|createSurface|setPowerMode|release|transactionCompleted)",
+                        + "|BootAnimation|bootanim|qmg|QMG|P6-|props |setprop|sf: (virt|layerState|bufferData|setTransactionState|frame #|getDynamicDisplayInfo|createSurface|setPowerMode|release|transactionCompleted)|binder: (checkService|getService|registry)|spin",
                 java.util.regex.Pattern.CASE_INSENSITIVE);
         // fix4 photo: DIAG tail was startup openat(mapper@*.so)
         // spam; decisive lines (guestlog/passthrough/hal-open)
@@ -274,7 +274,8 @@ public class MainActivity extends Activity {
         java.util.HashSet<String> seen = new java.util.HashSet<String>();
         for (String line : captured.split("\n")) {
             if (line.contains("skernel: notify #")) continue;
-            if (line.contains("openat(")) continue;
+            if (line.contains("openat(") || line.contains("readlinkat(")
+                        || line.contains("faccessat(")) continue;
             if (pat.matcher(line).find() && seen.add(line.trim())) {
                 hits.add(line.length() > 160
                         ? line.substring(0, 160) + "..." : line);
@@ -286,7 +287,8 @@ public class MainActivity extends Activity {
             for (String line : logText.split("\n")) {
                 String t = line.trim();
                 if (t.contains("skernel: notify #")) continue;
-                if (t.contains("openat(")) continue;
+                if (t.contains("openat(") || t.contains("readlinkat(")
+                        || t.contains("faccessat(")) continue;
                 if (pat.matcher(t).find() && seen.add(t)) {
                     hits.add(t.length() > 160
                             ? t.substring(0, 160) + "..." : t);
