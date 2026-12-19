@@ -9,6 +9,13 @@ set -euo pipefail
 cd "$(dirname "$0")"
 : "${JAVA_HOME:?}" "${BUILD_TOOLS:?}" "${ANDROID_JAR:?}" "${SKERNEL_BIN:?}" "${ROOTFS_TGZ:?}"
 OUT_APK="${OUT_APK:-$PWD/skernel-p4a.apk}"
+# Guard (fix45 regression): glibc static-pie supervisor dies SIGSYS
+# in app domain (set_robust_list/rseq). Must be the musl build.
+if [ "$(strings "$SKERNEL_BIN" | grep -c 'Fatal glibc error')" -gt 0 ]; then
+    echo "ERROR: SKERNEL_BIN=$SKERNEL_BIN is glibc; use skernel-musl" >&2
+    exit 1
+fi
+echo "skernel bin: $SKERNEL_BIN $(stat -c%s "$SKERNEL_BIN") bytes"
 export PATH="$JAVA_HOME/bin:$BUILD_TOOLS:$PATH"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT

@@ -652,3 +652,16 @@ rebuild hwui stub with -Wl,-soname,libhwui.so (keeping
 only libhwui.so and libskernel-crash.so missing SONAME,
 both fixed, re-audit clean. Marker `p7-fix45-hwuisoname`,
 handler fix45. Rootfs contents only, no guest files in repo.
+
+## P7 fix46 supervisor musl (fix45 packaging regression)
+Fix45 log: probe PASS, then every stage skernel exit=159
+(SIGSYS) immediately; DIAG blocks were stale logs from prior
+runs. Cause proven by APK contents: libskernel.so was
+989800 bytes, exactly skernel-aarch64 (glibc static-pie),
+not skernel-musl (335624). glibc startup calls
+set_robust_list/rseq, trapped by untrusted_app seccomp --
+same death as P4a v1. Fix46: package skernel-musl, and
+app/build.sh now refuses a glibc SKERNEL_BIN (strings check
+for "Fatal glibc error") so this cannot recur silently.
+Marker `p7-fix46-musl`, handler fix46. Rootfs contents
+only, no guest files in repo.
