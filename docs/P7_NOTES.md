@@ -78,3 +78,13 @@ nativebridge/app_process/abilist at INFO. `p7-test` echoes
 DIAG guest quota 10 -> 18, guestPat also matches P7 / abilist64=.
 Rootfs marker `p7-fix1-abilist`. VM validation: x86 supervisor
 against fix1 rootfs props prints `abilist64=arm64-v8a`, 726 props.
+
+## P7 fix2 (rootfs tar prefix)
+fix1 device photo: only 30 props, abilist64=(null), sku null,
+`load guest prog: ENOENT` for P6/P7. Cause: fix1 rootfs tar was
+packed without the `rootfs/` prefix (`./system/...`), so the app
+extractor (dest=filesDir, expects `rootfs/...`) put the guest tree
+beside an empty `rootfs/`; supervisor saw no build.props (30 seeded
+props) and no guest programs. fix2 repacks with `rootfs/` prefix,
+app clears the stale top-level dirs fix1 left and logs
+P4A-EXTRACT-FAIL if p7-test/build.prop are missing after extract.

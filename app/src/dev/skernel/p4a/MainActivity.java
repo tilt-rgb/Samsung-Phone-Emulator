@@ -124,12 +124,20 @@ public class MainActivity extends Activity {
 
         log("P4A-STEP extract rootfs");
         deleteRec(rootfs);
+        // P7 fix2: fix1 tar lost the rootfs/ prefix and extracted
+        // ./system/... straight into filesDir; clear that stale tree.
+        for (String stale : new String[]{"system","vendor","product",
+                "system_ext","odm","apex","data","dev","proc","sys"})
+            deleteRec(new File(files, stale));
         extractTarGz(getAssets().open("rootfs-p5.tar.gz"), files);
         File p3test = new File(rootfs, "system/bin/p3-test");
         log("P4A extract done p3-test exists=" + p3test.exists()
                 + " p4-test exists=" + new File(rootfs, "system/bin/p4-test").exists()
                 + " p5-test exists=" + new File(rootfs, "system/bin/p5-test").exists()
                 + " p6-test exists=" + new File(rootfs, "system/bin/p6-test").exists());
+        if (!new File(rootfs, "system/bin/p7-test").exists()
+                || !new File(rootfs, "system/build.prop").exists())
+            log("P4A-EXTRACT-FAIL rootfs prefix missing in tar");
         log("P4A rootfs-version="
                 + readSmall(new File(rootfs,
                         "system/etc/skernel-rootfs-version")));
