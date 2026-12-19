@@ -79,6 +79,21 @@ export BOOTCLASSPATH=$BOOTCLASSPATH:/system/framework/skernel-hello.jar
 # dev.skernel.Hello an argument: FindClass("/system/bin")
 # on the boot loader = the NCDFE seen since fix6. Classpath
 # for app_process comes from CLASSPATH env (already set).
+# fix12 diagnostic split (fix11: dex aligned, loader line gone,
+# still NCDFE): (a) dalvikvm boot-only Hello, no -cp, proves
+# boot loader can resolve Hello from bootclasspath jar;
+# (b) app_process with a known boot class RuntimeInit proves
+# app_process class dispatch; (c) app_process Hello as before.
+echo "P7-TRY dalvikvm-boot-only"
+timeout 25 /apex/com.android.art/bin/dalvikvm64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH dev.skernel.Hello >/data/p7-boot.out 2>/data/p7-boot.err
+echo "P7 dalvikvm-boot exit=$?"
+cat /data/p7-boot.out
+tail -n 6 /data/p7-boot.err | while IFS= read -r l; do echo "P7-ERR dalvikvm-boot: $l"; done
+echo "P7-TRY app_process-runtimeinit"
+timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH /system/bin com.android.internal.os.RuntimeInit >/data/p7-ri.out 2>/data/p7-ri.err
+echo "P7 app_process-runtimeinit exit=$?"
+cat /data/p7-ri.out
+tail -n 6 /data/p7-ri.err | while IFS= read -r l; do echo "P7-ERR app_process-ri: $l"; done
 timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH /system/bin dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
 echo "P7 app_process exit=$?"
 cat /data/p7-app.out

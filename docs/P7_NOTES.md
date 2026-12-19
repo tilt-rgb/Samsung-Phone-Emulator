@@ -283,3 +283,10 @@ not 4-aligned, so ART falls back to extraction, which
 apparently does not yield a boot-classloader class here.
 Fix11 zipaligns skernel-hello.jar to 4 bytes so the stored
 dex mmaps directly. Rootfs marker `p7-fix11-hello-zipalign4`.
+
+## P7 fix12 diagnostic split (fix11: aligned, still NCDFE)
+Dex loader warning gone in fix11, NCDFE unchanged, so stop
+guessing which class. Fix12 splits: (a) dalvikvm boot-only
+Hello (full BOOTCLASSPATH incl hello, no -cp); (b) app_process
+with known boot class com.android.internal.os.RuntimeInit;
+(c) app_process Hello. Marker `p7-fix12-diag-split`.
