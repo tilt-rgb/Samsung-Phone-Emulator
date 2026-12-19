@@ -1,0 +1,20 @@
+#!/system/bin/sh
+# P7: guest ART + app_process64 smallest proof.
+echo "rootfs-version=$(cat /system/etc/skernel-rootfs-version 2>/dev/null)"
+export ANDROID_ROOT=/system
+export ANDROID_DATA=/data
+export ANDROID_ART_ROOT=/apex/com.android.art
+CORE=/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar
+export BOOTCLASSPATH=$CORE:/system/framework/framework.jar:/system/framework/ext.jar
+export CLASSPATH=/system/framework/skernel-hello.jar
+mkdir -p /data/dalvik-cache /data/local/tmp
+rm -f /data/p7-hello.txt
+echo "P7-TRY dalvikvm64"
+timeout 25 /apex/com.android.art/bin/dalvikvm64 -Xbootclasspath:$CORE -cp /system/framework/skernel-hello.jar dev.skernel.Hello
+echo "P7 dalvikvm exit=$?"
+if [ -f /data/p7-hello.txt ]; then echo "P7 file:"; cat /data/p7-hello.txt; fi
+echo "P7-TRY app_process64"
+timeout 35 /system/bin/app_process64 /system/bin dev.skernel.Hello
+echo "P7 app_process exit=$?"
+if [ -f /data/p7-hello.txt ]; then echo "P7 file:"; cat /data/p7-hello.txt; fi
+echo "P7-TEST DONE"

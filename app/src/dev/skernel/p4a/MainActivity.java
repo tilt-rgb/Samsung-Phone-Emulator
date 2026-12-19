@@ -243,6 +243,23 @@ public class MainActivity extends Activity {
                         + " frames=" + frames6
                         + " frameSeq=" + lastFrameSeq + ")");
         printDiagSummary(s6, rc6, log6);
+        // P7: guest ART + app_process64 smallest proof.
+        File log7 = new File(files, "p7.log");
+        String[] cmd7 = new String[]{
+                skernel.getAbsolutePath(),
+                "--log", log7.getAbsolutePath(),
+                "--timeout", "90",
+                "--frame-file", frameFile.getAbsolutePath(),
+                rootfs.getAbsolutePath(),
+                "/system/bin/sh", "/system/bin/p7-test"};
+        StringBuilder captured7 = new StringBuilder();
+        int rc7 = runProcess(cmd7, files, 150, captured7);
+        log("P7 skernel exit=" + rc7);
+        String s7 = captured7.toString();
+        boolean p7pass = s7.contains("P7-JAVA PASS");
+        log(p7pass ? "P7-RESULT PASS (guest ART executed Java class)"
+                   : "P7-RESULT FAIL (see DIAG below; log=" + log7 + ")");
+        printDiagSummary(s7, rc7, log7);
         log("P4A hint: adb logcat -s P4A ; avc denials: adb logcat | grep -i avc");
     }
 
@@ -260,7 +277,7 @@ public class MainActivity extends Activity {
                         + "|sku |check exit|rootfs-version|hwservicemanager"
                         + "|transport|waited|could not|missing|killed"
                         + "|hw: |context manager|killed by signal|death-req|BR_DEAD|BR_FAILED|proc-died"
-                        + "|BootAnimation|bootanim|qmg|QMG|P6-|props |setprop|sf: (virt|txnDump|layerState|bufferData|setTransactionState|frame #|getDynamicDisplayInfo|createSurface|setPowerMode|release|transactionCompleted)|binder: (checkService|getService|registry)|spin",
+                        + "|BootAnimation|bootanim|qmg|QMG|P6-|P7-|P7 |props |setprop|sf: (virt|txnDump|layerState|bufferData|setTransactionState|frame #|getDynamicDisplayInfo|createSurface|setPowerMode|release|transactionCompleted)|binder: (checkService|getService|registry)|spin",
                 java.util.regex.Pattern.CASE_INSENSITIVE);
         // fix4 photo: DIAG tail was startup openat(mapper@*.so)
         // spam; decisive lines (guestlog/passthrough/hal-open)
@@ -316,7 +333,7 @@ public class MainActivity extends Activity {
         // virt/reply lines in the shared tier-1 quota. Reserve
         // separate quotas: last 14 guestlog, last 26 other tier1.
         java.util.regex.Pattern guestPat = java.util.regex.Pattern.compile(
-                "guestlog.*BootAnimation",
+                "guestlog.*(BootAnimation|dalvikvm|AndroidRuntime|nativeloader|nativebridge)|P7-",
                 java.util.regex.Pattern.CASE_INSENSITIVE);
         java.util.ArrayList<Integer> keep = new java.util.ArrayList<Integer>();
         int t1 = 0, g1 = 0;
@@ -500,6 +517,17 @@ public class MainActivity extends Activity {
             }
             if (type == '5') {
                 outFile.mkdirs();
+            } else if (type == '1') {
+                // P7: ART libs hardlinked into system/lib64
+                outFile.getParentFile().mkdirs();
+                File target = new File(destDir, link);
+                Files.deleteIfExists(outFile.toPath());
+                try {
+                    Files.createLink(outFile.toPath(), target.toPath());
+                } catch (Throwable e) {
+                    Files.copy(target.toPath(), outFile.toPath());
+                }
+                outFile.setExecutable(true, false);
             } else if (type == '2') {
                 outFile.getParentFile().mkdirs();
                 Files.deleteIfExists(outFile.toPath());
