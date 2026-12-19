@@ -6814,6 +6814,62 @@ static void prop_service_setup(void) {
     fprintf(stderr, "skernel: property_service listening (abstract)\n");
     g_prop_listen = s;
 }
+/* fix53: init sockets for the guest zygote. Real init creates
+ * /dev/socket/zygote + usap_pool_primary (init.zygote64.rc:
+ * stream 660 root system), binds, listens and passes the fds
+ * via ANDROID_SOCKET_zygote / ANDROID_SOCKET_usap_pool_primary
+ * env. Fix52 device log: preload complete, mount faked, then
+ * ZygoteServer.createManagedSocketFromInitSocket died listen
+ * ENOTSOCK on fd 29 -- the host app env leaks the HOST zygote's
+ * ANDROID_SOCKET_zygote=29, which in the guest is a non-socket.
+ * Supervisor plays init: create both stream sockets bound to
+ * the guest abstract names (so a later guest connect to
+ * /dev/socket/zygote, translated by handle_unix_socket_op,
+ * reaches this listener), listen, move to high fds without
+ * CLOEXEC so they survive fork + guest execve (close_cloexec_fds
+ * only closes FD_CLOEXEC), and hand the numbers to the guest
+ * via env in child_run. Supervisor keeps its copies bound for
+ * the session, so a second zygote attempt in the same run
+ * reuses the same listener; it never accepts -- the guest
+ * zygote does. */
+static int g_zygote_sock_fd = -1;
+static int g_usap_sock_fd = -1;
+static int make_init_socket(const char *guest_path) {
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s < 0) {
+        fprintf(stderr, "skernel: init socket %s: %s\n",
+                guest_path, strerror(errno));
+        return -1;
+    }
+    struct sockaddr_un un;
+    socklen_t alen = guest_abstract_addr(&un, guest_path);
+    if (bind(s, (struct sockaddr *)&un, alen) < 0 ||
+        listen(s, 8) < 0) {
+        fprintf(stderr, "skernel: init socket %s bind/listen: %s\n",
+                guest_path, strerror(errno));
+        close(s);
+        return -1;
+    }
+    /* High fd: guest fd allocation (props, binder eventfds,
+     * libraries) stays low; 190+ will not collide, and being
+     * occupied from the start the kernel never reuses it. */
+    int hi = fcntl(s, F_DUPFD, 190);
+    if (hi < 0) {
+        fprintf(stderr, "skernel: init socket %s dupfd: %s\n",
+                guest_path, strerror(errno));
+        close(s);
+        return -1;
+    }
+    close(s);
+    fprintf(stderr,
+            "skernel: init socket %s fd=%d abstract=%s fix53\n",
+            guest_path, hi, un.sun_path + 1);
+    return hi;
+}
+static void zygote_sockets_setup(void) {
+    g_zygote_sock_fd = make_init_socket("/dev/socket/zygote");
+    g_usap_sock_fd = make_init_socket("/dev/socket/usap_pool_primary");
+}
 /* Pending property_service clients: the guest's write() is itself
  * a seccomp notification, so data may not have arrived when we
  * accept; keep clients across supervisor iterations and process
@@ -7521,16 +7577,32 @@ static void child_run(int sock, const char *guest_prog, char **guest_argv,
     /* environment: inherit host, add guest basics */
     int envc = 0;
     while (environ[envc]) envc++;
-    char **envp = malloc(sizeof(char *) * (envc + 8));
+    char **envp = malloc(sizeof(char *) * (envc + 10));
     int n = 0;
     for (int i = 0; i < envc; i++) {
-        /* drop host Android vars that would confuse guest */
+        /* drop host Android vars that would confuse guest;
+         * ANDROID_SOCKET_* is the host zygote's init-socket fds
+         * (fix52: guest listen ENOTSOCK on leaked fd 29) --
+         * replaced below with our own guest sockets */
         if (!strncmp(environ[i], "ANDROID_ROOT=", 13) ||
             !strncmp(environ[i], "ANDROID_DATA=", 13) ||
+            !strncmp(environ[i], "ANDROID_SOCKET_", 15) ||
             !strncmp(environ[i], "BOOTCLASSPATH=", 14) ||
             !strncmp(environ[i], "PATH=", 5))
             continue;
         envp[n++] = environ[i];
+    }
+    if (g_zygote_sock_fd >= 0) {
+        char *e = malloc(64);
+        snprintf(e, 64, "ANDROID_SOCKET_zygote=%d",
+                 g_zygote_sock_fd);
+        envp[n++] = e;
+    }
+    if (g_usap_sock_fd >= 0) {
+        char *e = malloc(64);
+        snprintf(e, 64, "ANDROID_SOCKET_usap_pool_primary=%d",
+                 g_usap_sock_fd);
+        envp[n++] = e;
     }
     envp[n++] = "ANDROID_ROOT=/system";
     envp[n++] = "ANDROID_DATA=/data";
@@ -8028,6 +8100,7 @@ int main(int argc, char **argv) {
     props_init();
     logdw_sink_setup();
     prop_service_setup();
+    zygote_sockets_setup();
 
     int socks[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, socks) < 0) die("socketpair");

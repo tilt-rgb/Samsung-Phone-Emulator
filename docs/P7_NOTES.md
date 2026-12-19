@@ -759,3 +759,23 @@ src/tgt/fstype/flags and returning 0; guest namespace is
 already virtual via supervisor path translation. Marker
 `p7-fix52-mount`, handler fix52. Own source only, no guest
 files in repo.
+
+## P7 fix53 zygote init sockets from supervisor
+Fix52 log: mount/umount2 faked, preload complete again, then
+ZygoteServer.createManagedSocketFromInitSocket died listen
+ENOTSOCK on fd 29. The host app env leaks the host zygote's
+ANDROID_SOCKET_zygote=29, a non-socket in the guest. Fix53:
+supervisor plays init -- creates stream sockets bound to the
+guest abstract names /dev/socket/zygote and
+/dev/socket/usap_pool_primary (init.zygote64.rc), listens,
+moves them to high fds (190/191, no CLOEXEC, survive fork +
+guest execve), strips inherited ANDROID_SOCKET_* and passes
+ANDROID_SOCKET_zygote / ANDROID_SOCKET_usap_pool_primary env
+to the guest. Supervisor keeps its copies bound (never
+accepts; guest zygote does), so a second attempt reuses the
+listener. p7-test prints the env values. Host VM test (x86
+supervisor, leaked ANDROID_SOCKET_zygote=29): env replaced
+with 190,191, listen ok on both, guest connect to
+/dev/socket/zygote reached the listener, accept+read ok.
+Marker `p7-fix53-zygotesock`, handler fix53. Own source
+only, no guest files in repo.

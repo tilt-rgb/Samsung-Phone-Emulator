@@ -23,6 +23,7 @@ export CLASSPATH=/system/framework/skernel-hello.jar
 mkdir -p /data/dalvik-cache/arm64 /data/local/tmp
 rm -f /data/p7-hello.txt
 echo "P7 abilist64=$(getprop ro.product.cpu.abilist64 2>/dev/null)"
+echo "P7 ANDROID_SOCKET_zygote=$ANDROID_SOCKET_zygote ANDROID_SOCKET_usap_pool_primary=$ANDROID_SOCKET_usap_pool_primary"
 run_try() {
   name=$1; tmo=$2; shift 2
   echo "P7-TIME $(date +%H:%M:%S) P7-TRY $name timeout=${tmo}s"
