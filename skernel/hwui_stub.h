@@ -13,7 +13,10 @@ typedef struct { const char* name; const char* signature; void* fnPtr; }
 /* JNI vtable indices (jni.h JNINativeInterface order, verified). */
 #define JNI_FindClass        6
 #define JNI_ExceptionClear   17
+#define JNI_NewGlobalRef     21
 #define JNI_DeleteLocalRef   23
+#define JNI_NewLocalRef      25
+#define JNI_NewDirectByteBuffer 229
 #define JNI_NewStringUTF     167
 #define JNI_NewByteArray     176
 #define JNI_NewIntArray      179
@@ -81,7 +84,7 @@ static void* dummy_vtable[16] = {
     (void*)noop_finalizer, (void*)noop_finalizer,
     (void*)noop_finalizer, (void*)noop_finalizer,
 };
-static char dummy_arena[1 << 20];
+static char dummy_arena[8 << 20]; /* fix78: 1MB wrapped at 4096 objs, overwriting live Font packed style/buffer slots */
 static long dummy_off;
 static void* dummy_obj(void) {
     long off = __atomic_fetch_add(&dummy_off, 256, __ATOMIC_RELAXED);
@@ -89,6 +92,7 @@ static void* dummy_obj(void) {
     void** obj = (void**)(dummy_arena + off);
     obj[0] = dummy_vtable;
     obj[1] = (void*)(long)0x10000000; /* RefBase strong count */
+    for (int i = 2; i < 16; i++) obj[i] = 0; /* no stale packed/buffer */
     return obj;
 }
 
@@ -112,23 +116,42 @@ static int ret_weight(void) { return 400; }
  * vtable+refcount) and return it from nGetPackedStyle. A fixed 400
  * would collide in FontFamily$Builder.addFont duplicate-style check
  * (sans-serif has 18 weight/slant combos). */
-static long font_obj_with_packed(int weight, int slant) {
+static long font_obj_with_packed(int weight, int slant, void* buffer_global) {
     long* obj = (long*)dummy_obj();
     if (weight < 1 || weight > 1000) weight = 400;
     obj[2] = weight | (slant ? 0x10000 : 0);
+    obj[3] = (long)buffer_global;
     return (long)obj;
 }
+static void* font_buffer_global(long ptr) {
+    long base = (long)dummy_arena;
+    if (ptr >= base && ptr < base + (long)sizeof(dummy_arena))
+        return (void*)((long*)ptr)[3];
+    return 0;
+}
+/* fix78: Font.getBuffer() calls nNewByteBuffer(mNativePtr) and passes
+ * the result as referent to NativeAllocationRegistry (dex-proven:
+ * Font.getBuffer:554, via Font.toString in FontFamily$Builder.addFont
+ * duplicate-style log). Generic ret_null threw IllegalArgumentException
+ * "referent is null", killing system_server in loadPreinstalledSystem-
+ * FontMap after fix77 fixed the weight. nBuild receives the real
+ * mmap'ed ByteBuffer from Java; keep a global ref (local would die
+ * with the JNI frame) in slot 3 and hand back a fresh local ref. */
 static long font_builder_nbuild(void* env, void* clazz, long builder,
                                 void* buffer, void* path, void* locale,
                                 int weight, int slant, int ttc) {
-    (void)env; (void)clazz; (void)builder; (void)buffer; (void)path;
-    (void)locale; (void)ttc;
-    return font_obj_with_packed(weight, slant);
+    (void)clazz; (void)builder; (void)path; (void)locale; (void)ttc;
+    void* global = 0;
+    if (buffer) {
+        void* (*new_global)(void*, void*) = jni_fn(env, JNI_NewGlobalRef);
+        global = new_global(env, buffer);
+    }
+    return font_obj_with_packed(weight, slant, global);
 }
 static long font_builder_nclone(void* env, void* clazz, long a, long b,
                                 int weight, int slant, int ttc) {
-    (void)env; (void)clazz; (void)a; (void)b; (void)ttc;
-    return font_obj_with_packed(weight, slant);
+    (void)env; (void)clazz; (void)a; (void)ttc;
+    return font_obj_with_packed(weight, slant, font_buffer_global(b));
 }
 static int font_packed_style(void* env, void* clazz, long ptr) {
     (void)env; (void)clazz;
@@ -141,7 +164,22 @@ static int font_packed_style(void* env, void* clazz, long ptr) {
 }
 static long font_clone_font(void* env, void* clazz, long ptr) {
     int packed = font_packed_style(env, clazz, ptr);
-    return font_obj_with_packed(packed & 0xFFFF, packed & 0x10000);
+    return font_obj_with_packed(packed & 0xFFFF, packed & 0x10000,
+                                font_buffer_global(ptr));
+}
+static void* font_new_byte_buffer(void* env, void* clazz, long ptr) {
+    (void)clazz;
+    void* global = font_buffer_global(ptr);
+    if (global) {
+        void* (*new_local)(void*, void*) = jni_fn(env, JNI_NewLocalRef);
+        void* local = new_local(env, global);
+        if (local) return local;
+    }
+    /* Fallback (font not built via nBuild): non-null direct buffer so
+     * registerNativeAllocation never sees a null referent. */
+    void* (*new_direct)(void*, void*, long) =
+        jni_fn(env, JNI_NewDirectByteBuffer);
+    return new_direct(env, dummy_arena, 16);
 }
 static long ret_dummy(void) { return (long)dummy_obj(); }
 static long ret_finalizer(void) { return (long)(void*)noop_finalizer; }

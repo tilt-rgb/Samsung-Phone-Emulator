@@ -25,7 +25,15 @@ EXCLUDE = {
 STATS = "Landroid/graphics/GraphicsStatsService;"
 
 
-def impl_for(name, sig):
+def impl_for(name, sig, cls=""):
+    # fix78: Font buffer must round-trip (see hwui_stub.h); nBuild/nClone
+    # names collide across classes, so match class+sig too.
+    if cls == "Landroid/graphics/fonts/Font;" and name == "nNewByteBuffer":
+        return "font_new_byte_buffer"
+    if cls == "Landroid/graphics/fonts/Font$Builder;" and name == "nBuild":
+        return "font_builder_nbuild"
+    if cls == "Landroid/graphics/fonts/Font$Builder;" and name == "nClone":
+        return "font_builder_nclone"
     # fix77: Font packed style must carry real weight/slant (see
     # hwui_stub.h); generic dummies kill system_server Typeface init.
     if name == "nGetPackedStyle":
@@ -95,7 +103,7 @@ def main():
         var = "m_" + cls[1:-1].replace("/", "_").replace("$", "_")
         out.append(f"static const JNINativeMethod {var}[] = {{")
         for name, sig in methods:
-            out.append(f'    {{"{name}", "{sig}", (void*){impl_for(name, sig)}}},')
+            out.append(f'    {{"{name}", "{sig}", (void*){impl_for(name, sig, cls)}}},')
             total += 1
         out.append("};")
     out.append("")
@@ -111,7 +119,7 @@ def main():
     out.append("")
     out.append("static const JNINativeMethod m_stats[] = {")
     for name, sig in stats:
-        out.append(f'    {{"{name}", "{sig}", (void*){impl_for(name, sig)}}},')
+        out.append(f'    {{"{name}", "{sig}", (void*){impl_for(name, sig, cls)}}},')
     out.append("};")
     out.append(f"static const JNINativeMethod* stats_methods = m_stats;")
     out.append(f"static const int stats_methods_count = {len(stats)};")

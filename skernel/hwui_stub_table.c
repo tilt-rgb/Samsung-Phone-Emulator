@@ -630,7 +630,7 @@ static const JNINativeMethod m_android_graphics_fonts_Font[] = {
     {"nGetPackedStyle", "(J)I", (void*)font_packed_style},
     {"nGetReleaseNativeFont", "()J", (void*)ret_dummy},
     {"nGetSourceId", "(J)I", (void*)ret_zero},
-    {"nNewByteBuffer", "(J)Ljava/nio/ByteBuffer;", (void*)ret_null},
+    {"nNewByteBuffer", "(J)Ljava/nio/ByteBuffer;", (void*)font_new_byte_buffer},
 };
 static const JNINativeMethod m_android_graphics_fonts_FontFamily_Builder[] = {
     {"nAddFont", "(JJ)V", (void*)ret_void},

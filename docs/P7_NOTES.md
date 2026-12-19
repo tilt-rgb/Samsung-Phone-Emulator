@@ -1337,3 +1337,36 @@ Packaging as fix76 (tar 172MB, placeholder + stored injection,
 zipalign/apksigner same cert); verified tar listing in final
 APK (932 entries, rootfs/ prefix, marker, fonts, p7-test) and
 extraction simulation. Own source only, no guest fonts in repo.
+
+## P7 fix78 hwui stub Font buffer round-trip (Typeface referent)
+Device log fix77: weight resolved, Entered the Android
+system server, InitBeforeStartServices complete, new FATAL
+in same Typeface.loadPreinstalledSystemFontMap:
+IllegalArgumentException "referent is null" at
+NativeAllocationRegistry.registerNativeAllocation <-
+Font.getBuffer(Font.java:554) <- Font.toString <-
+FontFamily$Builder.addFont:105 (duplicate-style log path)
+<- SystemFonts.createFontFamily. Cause proven in guest dex:
+Font.getBuffer calls native Font.nNewByteBuffer(mNativePtr)
+and registers the result as referent; stub table had generic
+ret_null. Fix78: Font$Builder.nBuild keeps a JNI global ref
+to the real mmap'ed ByteBuffer Java passed in (slot 3 of the
+dummy object; local ref would die with the JNI frame),
+nClone/nCloneFont copy it, nNewByteBuffer returns a fresh
+local ref (fallback: non-null direct buffer). Dummy arena
+1MB->8MB and slots zeroed: arena wrapped at 4096 objects,
+overwriting live Font packed-style/buffer slots (likely why
+a duplicate style reached addFont at all). gen_hwui_stub.py
+special-cases Font nNewByteBuffer and Font$Builder
+nBuild/nClone by class+name. Neighbors audited: nGetAxisCount
+0 (empty axes), nGetFontPath/nGetLocaleList empty string,
+FontFamily$Builder nBuild dummy (registry referent is the
+FontFamily object itself), Typeface natives dummy/empty --
+none null-object. Marker p7-fix78-fontbuffer, log bump
+fix78. Preload clang -fno-builtin, memset disasm byte loop
+no self-call, exports identical; hwui stub exports identical,
+SONAME libhwui.so. Supervisor musl 353504B, no glibc.
+Packaging as fix76/77 (tar 172MB rootfs/ prefix, placeholder
++ stored injection, zipalign/apksigner same cert); verified
+tar listing in final APK (932 entries, marker, fonts,
+p7-test) and extraction simulation. Own source only.
