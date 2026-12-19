@@ -1,0 +1,109 @@
+/* Dummy libhwui: generic android.graphics JNI natives for zygote preload.
+ * Nostdlib, no DT_NEEDED (guest linker loads it like the old asm stub).
+ * Real libhwui pulls a 204-lib/75MB closure (pdfium/stagefright/vulkan);
+ * preloadDrawables only needs Paint/Path/Matrix/... natives to exist and
+ * return harmless values. Real rendering still needs the real libhwui.
+ */
+#ifndef SKERNEL_HWUI_STUB_H
+#define SKERNEL_HWUI_STUB_H
+
+typedef struct { const char* name; const char* signature; void* fnPtr; }
+    JNINativeMethod;
+
+/* JNI vtable indices (jni.h JNINativeInterface order, verified). */
+#define JNI_FindClass        6
+#define JNI_ExceptionClear   17
+#define JNI_DeleteLocalRef   23
+#define JNI_NewStringUTF     167
+#define JNI_NewByteArray     176
+#define JNI_NewIntArray      179
+#define JNI_NewLongArray     180
+#define JNI_NewFloatArray    181
+#define JNI_RegisterNatives  215
+
+static void* jni_fn(void* env, int idx) {
+    void** vtable = *(void***)env;
+    return vtable[idx];
+}
+
+/* --- raw write(2) for one diagnostic line --- */
+static long sys_write(const char* s, long n) {
+    register long x8 __asm__("x8") = 64; /* __NR_write */
+    register long x0 __asm__("x0") = 2;
+    register const char* x1 __asm__("x1") = s;
+    register long x2 __asm__("x2") = n;
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2)
+                     : "memory");
+    return x0;
+}
+static void log_str(const char* s) {
+    long n = 0;
+    while (s[n]) n++;
+    sys_write(s, n);
+}
+static void log_int(long v) {
+    char buf[24];
+    int i = 23;
+    buf[i] = 0;
+    if (v == 0) buf[--i] = '0';
+    while (v > 0) { buf[--i] = '0' + (v % 10); v /= 10; }
+    log_str(buf + i);
+}
+
+/* compiler may emit these even nostdlib */
+void* memset(void* d, int c, unsigned long n) {
+    unsigned char* p = d;
+    while (n--) *p++ = (unsigned char)c;
+    return d;
+}
+void* memcpy(void* d, const void* s, unsigned long n) {
+    unsigned char* p = d;
+    const unsigned char* q = s;
+    while (n--) *p++ = *q++;
+    return d;
+}
+
+/* --- dummy native objects: zeroed arena, never freed --- */
+static char dummy_arena[1 << 20];
+static long dummy_off;
+static void* dummy_obj(void) {
+    long off = __atomic_fetch_add(&dummy_off, 256, __ATOMIC_RELAXED);
+    if (off + 256 > (long)sizeof(dummy_arena)) return dummy_arena;
+    return dummy_arena + off;
+}
+static void noop_finalizer(void* p) { (void)p; }
+
+/* --- generic native implementations (extra args ignored) --- */
+static void ret_void(void) {}
+static int ret_true(void) { return 1; }
+static int ret_false(void) { return 0; }
+static int ret_zero(void) { return 0; }
+static int ret_one(void) { return 1; }
+static int ret_weight(void) { return 400; }
+static long ret_dummy(void) { return (long)dummy_obj(); }
+static long ret_finalizer(void) { return (long)(void*)noop_finalizer; }
+static float ret_float0(void) { return 0.0f; }
+static double ret_double0(void) { return 0.0; }
+static void* ret_null(void) { return 0; }
+static void* ret_empty_string(void* env) {
+    void* (*fn)(void*, const char*) = jni_fn(env, JNI_NewStringUTF);
+    return fn(env, "");
+}
+static void* ret_empty_byte_array(void* env) {
+    void* (*fn)(void*, int) = jni_fn(env, JNI_NewByteArray);
+    return fn(env, 0);
+}
+static void* ret_empty_int_array(void* env) {
+    void* (*fn)(void*, int) = jni_fn(env, JNI_NewIntArray);
+    return fn(env, 0);
+}
+static void* ret_empty_long_array(void* env) {
+    void* (*fn)(void*, int) = jni_fn(env, JNI_NewLongArray);
+    return fn(env, 0);
+}
+static void* ret_empty_float_array(void* env) {
+    void* (*fn)(void*, int) = jni_fn(env, JNI_NewFloatArray);
+    return fn(env, 0);
+}
+
+#endif

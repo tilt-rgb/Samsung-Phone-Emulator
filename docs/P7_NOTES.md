@@ -600,3 +600,29 @@ audit of framework jars: remaining missing lib*.so strings
 are Samsung voice/monochrome/uibc, not preload path.
 Marker `p7-fix42-javacrypto`, handler fix42. Rootfs
 contents only, no guest files in repo.
+
+## P7 fix43 hwui stub JNI registration at preloadDrawables
+Fix42 log: preloadResources advanced to preloadDrawables,
+died UnsatisfiedLinkError No implementation found for
+android.graphics.Paint.nInit(). Cause proven: Paint natives
+are registered by libhwui register_android_graphics_classes
+(libandroid_runtime imports it + GraphicsStatsService from
+libhwui); rootfs libhwui was the fix40 asm stub whose
+register function was return-0, so no graphics natives
+existed. Real libhwui closure audited: 204 libs, 75MB
+guest total, 62 missing in rootfs (pdfium/stagefright/
+codec2/drm...) plus stub libvulkan/libmediandk/libpdfium;
+deferred until real rendering. Fix43: own nostdlib stub
+libhwui (skernel/hwui_stub.c + generated table) registering
+generic dummy implementations for 918 android.graphics
+native methods across 79 classes (extracted from
+framework.jar dex declarations), excluding BLASTBufferQueue/
+SurfaceTexture/GraphicBuffer which libandroid_runtime
+registers itself; GraphicsStatsService registered by its
+own entry point. Dummy semantics: zeroed arena pointers for
+long-returning creators, no-op function for
+finalizer/release-func getters, true for boolean success,
+400 for font weight, empty string/arrays, null objects.
+Preload only; real rendering still needs real libhwui.
+Marker `p7-fix43-hwuistub`, handler fix43. Rootfs contents
+only, no guest files in repo.
