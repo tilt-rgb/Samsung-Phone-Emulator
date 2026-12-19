@@ -2429,8 +2429,13 @@ static void addfd_respond(int nfd, struct seccomp_notif *req,
 #define BINDER_ARENA_BASE 0x6000000000ULL
 #define BINDER_ARENA_SIZE (4 * 1024 * 1024)
 /* Fake binder mmap slots, one per domain, right after the arena in
- * the same pre-fork mapping. */
-#define BINDER_MMAP_SIZE (1024 * 1024)
+ * the same pre-fork mapping. fix73: slot was 1MB, but system_server
+ * asks libbinder for a 2M transaction buffer ("system_server uses
+ * 2M binder buffer" then mmap ~2M-8K) and got -EINVAL over-slot,
+ * aborting in ProcessState ("unable to mmap transaction memory",
+ * fix72 log). 4MB covers 2M with headroom; total pre-fork mapping
+ * is arena 4MB + 3*4MB = 16MB VA, COW, untouched pages cost 0. */
+#define BINDER_MMAP_SIZE (4 * 1024 * 1024)
 #define BINDER_MAP_TOTAL (BINDER_ARENA_SIZE + 3 * BINDER_MMAP_SIZE)
 static uintptr_t g_binder_arena = 0; /* VA in every guest process */
 
@@ -7137,7 +7142,7 @@ static void logdw_sink_drain(void) {
              strcasestr(tagbuf, "ziparchive") ||
              strcasestr(msgbuf, "LoadNativeLibrary") ||
              strcasestr(msgbuf, "namespace") ||
-             /* P7 fix72: SystemServer bootstrap logs at INFO under
+             /* P7 fix73: SystemServer bootstrap logs at INFO under
               * these tags; child died ~1s after ProcessState with
               * the reason invisible (only W/E/F mirrored). */
              strcasestr(tagbuf, "SystemServer") ||
@@ -7243,7 +7248,7 @@ static int make_init_socket(const char *guest_path) {
     }
     close(s);
     fprintf(stderr,
-            "skernel: init socket %s fd=%d abstract=%s fix72 backlog=128\n",
+            "skernel: init socket %s fd=%d abstract=%s fix73 backlog=128\n",
             guest_path, hi, un.sun_path + 1);
     return hi;
 }
@@ -7397,7 +7402,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
     if (len < sizeof(sa_family_t) ||
         child_read(req->pid, req->data.args[1], &un, len) < 0) {
         fprintf(stderr,
-                "skernel: unix %s fix72 pid=%d sockaddr read failed "
+                "skernel: unix %s fix73 pid=%d sockaddr read failed "
                 "len=%zu -> ECONNREFUSED (not leaked to host)\n",
                 is_bind ? "bind" : "connect", req->pid, len);
         respond(nfd, req, 0, -ECONNREFUSED, 0);
@@ -7425,7 +7430,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
             if (g_unix_log_count < 10) {
                 g_unix_log_count++;
                 fprintf(stderr,
-                        "skernel: unix %s fix72 pid=%d abstract @%s "
+                        "skernel: unix %s fix73 pid=%d abstract @%s "
                         "-> host namespace (unknown name)\n",
                         is_bind ? "bind" : "connect", req->pid, name);
             }
@@ -7434,7 +7439,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
         }
         snprintf(guest_abs, sizeof(guest_abs), "/dev/socket/%s", name);
         fprintf(stderr,
-                "skernel: unix %s fix72 pid=%d abstract @%s "
+                "skernel: unix %s fix73 pid=%d abstract @%s "
                 "translated to %s\n",
                 is_bind ? "bind" : "connect", req->pid, name,
                 guest_abs);
@@ -7443,7 +7448,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
         normalize_guest(t->cwd, un.sun_path, guest_abs,
                         sizeof(guest_abs));
     }
-    /* fix72: guest is zygote64_32 (ro.zygote=zygote64_32,
+    /* fix73: guest is zygote64_32 (ro.zygote=zygote64_32,
      * abilist32 non-empty). ZygoteInit.handleSystemServerProcess
      * in the system_server child calls hasSecondZygote(abiList64)
      * (ro.product.cpu.abilist != "arm64-v8a" -> true) then
@@ -7471,7 +7476,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
     int sfd = pidfd_getfd_from(t->tgid, (int)req->data.args[0]);
     if (sfd < 0) {
         fprintf(stderr,
-                "skernel: unix %s fix72 pid=%d %s pidfd_getfd "
+                "skernel: unix %s fix73 pid=%d %s pidfd_getfd "
                 "failed: %s\n",
                 is_bind ? "bind" : "connect", req->pid, guest_abs,
                 strerror(-sfd));
@@ -7493,10 +7498,10 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
         g_unix_log_count < 60) {
         g_unix_log_count++;
         fprintf(stderr,
-                "skernel: unix %s fix72 pid=%d %s -> abstract %s : %s%s\n",
+                "skernel: unix %s fix73 pid=%d %s -> abstract %s : %s%s\n",
                 is_bind ? "bind" : "connect", req->pid, guest_abs,
                 hun.sun_path + 1, r == 0 ? "ok" : strerror(e),
-                alias ? " (alias fix72)" : "");
+                alias ? " (alias fix73)" : "");
     }
     if (r == 0) respond(nfd, req, 0, 0, 0);
     else respond(nfd, req, 0, -e, 0);
@@ -8053,8 +8058,9 @@ static int supervise(int nfd, pid_t initial) {
             if (kind != FDK_BINDER) {
                 respond_continue(nfd, &req);
             } else if (req.data.args[1] > BINDER_MMAP_SIZE) {
-                fprintf(g_log, "  binder: mmap %llu bytes domain %d "
-                        "-> -EINVAL (over slot)\n",
+                fprintf(stderr, "skernel: binder mmap fix73 pid=%d "
+                        "%llu bytes domain %d -> -EINVAL (over slot)\n",
+                        req.pid,
                         (unsigned long long)req.data.args[1], domain);
                 respond(nfd, &req, 0, -EINVAL, 0);
             } else {
@@ -8069,6 +8075,17 @@ static int supervise(int nfd, pid_t initial) {
                         "-> slot %#lx\n", domain,
                         (unsigned long long)req.data.args[1],
                         (unsigned long)slot);
+                /* fix73: visible proof the 2M system_server mmap
+                 * now fits; cap so binder-heavy phases don't spam */
+                static int binder_mmap_logged;
+                if (binder_mmap_logged < 20) {
+                    binder_mmap_logged++;
+                    fprintf(stderr, "skernel: binder mmap fix73 "
+                            "pid=%d domain %d %llu bytes -> slot "
+                            "%#lx ok\n", req.pid, domain,
+                            (unsigned long long)req.data.args[1],
+                            (unsigned long)slot);
+                }
                 respond(nfd, &req, (int64_t)slot, 0, 0);
             }
         }
@@ -8130,7 +8147,7 @@ static int supervise(int nfd, pid_t initial) {
                 peercred_logged = 1;
                 fprintf(stderr,
                         "skernel: getsockopt SO_PEERCRED faked "
-                        "fix72 pid=%d -> uid=1000\n", req.pid);
+                        "fix73 pid=%d -> uid=1000\n", req.pid);
             }
             child_write(req.pid, req.data.args[3], &cred,
                         sizeof(cred));
@@ -8143,7 +8160,7 @@ static int supervise(int nfd, pid_t initial) {
             if ((int)req.data.args[0] == g_zygote_sock_fd ||
                 (int)req.data.args[0] == g_usap_sock_fd)
                 fprintf(stderr,
-                        "skernel: accept fix72 pid=%d on init "
+                        "skernel: accept fix73 pid=%d on init "
                         "socket fd=%d\n",
                         req.pid, (int)req.data.args[0]);
             respond_continue(nfd, &req);
@@ -8601,7 +8618,7 @@ static void props_init(void) {
         fprintf(stderr, "skernel: abilist64=%s\n",
                 prop_get("ro.product.cpu.abilist64") ?: "(null)");
     }
-    /* fix72: host Edge 70 is 64-bit only (Mason's reminder) --
+    /* fix73: host Edge 70 is 64-bit only (Mason's reminder) --
      * guest must see a 64-only device. Guest build.prop says
      * ro.zygote=zygote64_32 + abilist32=armeabi-v7a,armeabi,
      * which made system_server waitForSecondaryZygote (fix70
@@ -8625,7 +8642,7 @@ static void props_init(void) {
         }
         prop_set("ro.zygote", "zygote64", 1);
         fprintf(stderr,
-                "skernel: 64-only props fix72 ro.zygote=%s "
+                "skernel: 64-only props fix73 ro.zygote=%s "
                 "abilist=%s abilist32='%s'\n",
                 prop_get("ro.zygote"),
                 prop_get("ro.product.cpu.abilist"),

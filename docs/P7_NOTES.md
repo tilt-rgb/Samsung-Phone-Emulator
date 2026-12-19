@@ -1204,3 +1204,25 @@ DIAG guestlog quota includes them. Preload clang -fno-builtin
 (fix69 lesson), memset disasm byte loop, 31 exports.
 Supervisor musl recompiled, no glibc. Marker
 `p7-fix72-sstimeout`, handler fix72. Own source only.
+
+## P7 fix73 binder mmap slot 1MB -> 4MB (system_server 2M)
+Fix72 log named the abort: system_server child 30738 tid
+30745 "system_server uses 2M binder buffer" then ProcessState F
+"Binder driver '/dev/binder' could not be opened. Terminating:
+Using /dev/binder failed: unable to mmap transaction memory."
+-> SIGABRT sig=6 pc-off 0x450b0. Cause PROVEN in supervisor
+code: fake binder mmap answered from per-domain slots of
+BINDER_MMAP_SIZE=1MB and any mmap over the slot got -EINVAL.
+Normal processes ask ~1M-8K and fit (binder_test,
+servicemanager, zygote parent all passed); system_server asks
+~2M-8K, over the slot, every run. Fix73: BINDER_MMAP_SIZE
+4MB (pre-fork mapping arena 4MB + 3 domains*4MB = 16MB VA
+COW, untouched pages free), binder mmap success/over-slot now
+logged to stderr "binder mmap fix73 pid= domain bytes ok"
+(capped 20) so the 2M mmap is visible in the device log.
+No per-process buffer needed: parcels travel as arena
+pointers, the slot VA is never dereferenced by libbinder.
+Preload log bump only, clang -fno-builtin (fix69 lesson),
+memset disasm byte loop, 31 exports identical. Supervisor
+musl recompiled, no glibc. p7-test P7-KEY fix73. Marker
+`p7-fix73-bindermmap`, handler fix73. Own source only.
