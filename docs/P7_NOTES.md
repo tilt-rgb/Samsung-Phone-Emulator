@@ -391,3 +391,10 @@ Fix27: all -Xint attempts exit=1 bytes=0 (libart string:
 "-Xusejit:true and -Xint cannot be specified together";
 guest props likely set usejit). Fix28 uses -Xusejit:false.
 Marker `p7-fix28-nojit`.
+
+## P7 fix29 crash handler LD_PRELOAD
+Fix28: -Xusejit:false still SIGSEGV after SemAffinity, so
+crash is native init, not JIT. Fix29 preloads
+libskernel-crash.so (musl, own source crash_handler.c)
+printing fault/pc/lr/sp/x0/x1 on SIGSEGV/BUS/ABRT.
+Marker `p7-fix29-crash`.

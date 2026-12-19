@@ -146,8 +146,8 @@ run_try() {
   echo "P7 $name exit=$rc bytes=$(wc -c </data/p7-$name.out)"
   { head -n 40 /data/p7-$name.out; echo P7-ERR-SNIP; tail -n 40 /data/p7-$name.out; } | while IFS= read -r l; do echo "P7-ERR $name: $l"; done
 }
-run_try app-nojit /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin dev.skernel.Hello
-run_try zygote-nojit /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin --zygote
-run_try zygote-ss-nojit /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin --zygote --start-system-server
+run_try app-crash env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin dev.skernel.Hello
+run_try zygote-crash env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin --zygote
+run_try zygote-ss-crash env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin --zygote --start-system-server
 if [ -f /data/p7-hello.txt ]; then echo "P7 file:"; cat /data/p7-hello.txt; fi
 echo "P7-TEST DONE"
