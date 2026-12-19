@@ -6188,7 +6188,11 @@ static void handle_openat(int nfd, struct seccomp_notif *req,
         strstr(guest_abs, "/sys/class/lcd") ||
         strstr(guest_abs, "/sys/class/sec") ||
         strstr(guest_abs, "allocator") || strstr(guest_abs, ".jar") ||
-        strstr(guest_abs, ".dex") || strstr(guest_abs, ".dm"))
+        strstr(guest_abs, ".dex") || strstr(guest_abs, ".dm") ||
+        strstr(guest_abs, "libart.so") ||
+        strstr(guest_abs, "libopenjdk") ||
+        strstr(guest_abs, "libjavacore") ||
+        strstr(guest_abs, "libandroid_runtime"))
         fprintf(stderr, "skernel: hal-open pid=%d %s -> %s\n", req->pid, guest_abs,
                 fd < 0 ? strerror(saved) : "ok");
     if (fd < 0) {

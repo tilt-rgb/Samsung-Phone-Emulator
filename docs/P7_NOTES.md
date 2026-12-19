@@ -449,3 +449,26 @@ Also si_addr is at siginfo offset 16, not 128. Maps dump now
 streams line-by-line (64K buffer truncated before high
 mappings) and reports maps-bytes/matched. Marker
 `p7-fix35-uctx`.
+
+## P7 fix36 duplicate libart across namespaces
+Fix35 log: pc-off=0x109c in /memfd:skernel-lib r-xp
+fileoff 0x4000, fault=0x278, insn ldr x24,[x8,#0x278]
+x8=0, after SemAffinityControl register. Insn fingerprint
+search over guest libs: libopenjdkjvm.so JVM_NativeLoad
++0x78 (file 0x509c). Disasm: x8 = GOT[0x8238] =
+&art::Runtime::instance_, ldr x8,[x8] = instance_ == NULL,
+then instance_->java_vm_ (+0x278) deref. ART is running, so
+libopenjdkjvm bound to a SECOND libart copy whose instance_
+was never set: duplicate load across linker namespaces
+(rootfs hardlinks APEX art libs into /system/lib64, search
+paths list /system first, supervisor memfd delivery breaks
+inode dedup, and ld.config link shared_libs did not include
+art libs on most links). Fix36: add art libs (libart,
+libartbase, libdexfile, libopenjdkjvm, libjavacore,
+libopenjdk, libandroidio, libnpt, libprofile, libsigchain,
+libnativebridge, libartpalette, libart-compiler,
+libart-dexlayout) to every namespace link shared_libs in
+linkerconfig/ld.config.txt; supervisor hal-open mirror now
+also logs libart/libopenjdk/libjavacore/libandroid_runtime
+opens with pid+path to correlate which copy loads where.
+Marker `p7-fix36-artns`.
