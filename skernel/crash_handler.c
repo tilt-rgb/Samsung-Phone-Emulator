@@ -46,3 +46,48 @@ __attribute__((constructor)) static void init(void) {
     const char *m = "SKERNEL-CRASH handler installed\n";
     (void)!write(2, m, strlen(m));
 }
+
+/* Interpose sigaction: signal 34 (libandroidio
+ * AsynchronousCloseMonitor) fails ENOENT on device even with
+ * supervisor faking rt_sigaction(34), so the syscall likely
+ * never reaches the supervisor (host app seccomp errno).
+ * Pretend success for 34; forward others raw. */
+struct kernel_sigaction {
+    void *handler;
+    unsigned long flags;
+    void *restorer;
+    unsigned long mask[2];
+};
+int sigaction(int sig, const struct sigaction *act,
+              struct sigaction *old) {
+    if (sig == 34) {
+        if (old) memset(old, 0, sizeof(*old));
+        const char *m = "SKERNEL-CRASH sigaction(34) faked\n";
+        (void)!write(2, m, strlen(m));
+        return 0;
+    }
+    struct kernel_sigaction kact, kold;
+    memset(&kact, 0, sizeof(kact));
+    if (act) {
+        kact.handler = (void *)act->sa_sigaction;
+        kact.flags = act->sa_flags;
+        memcpy(kact.mask, &act->sa_mask, sizeof(kact.mask));
+    }
+    long r;
+    register long x8 __asm__("x8") = 134;
+    register long x0 __asm__("x0") = sig;
+    register long x1 __asm__("x1") = act ? (long)&kact : 0;
+    register long x2 __asm__("x2") = old ? (long)&kold : 0;
+    register long x3 __asm__("x3") = 8;
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1),
+                     "r"(x2), "r"(x3) : "memory");
+    r = x0;
+    if (r < 0) return -1;
+    if (old) {
+        memset(old, 0, sizeof(*old));
+        old->sa_sigaction = kold.handler;
+        old->sa_flags = kold.flags;
+        memcpy(&old->sa_mask, kold.mask, sizeof(kold.mask));
+    }
+    return 0;
+}

@@ -412,3 +412,10 @@ such file or directory", pending IOException, ART abort.
 libandroidio async_close_monitor_static_init sigaction(34).
 Supervisor now fakes rt_sigaction success for 34 like SIGSYS.
 Marker `p7-fix31-sig34`.
+
+## P7 fix32 sigaction interposer
+Fix31 supervisor fake rt_sigaction(34) never triggered (no
+log line), still ENOENT abort: host app seccomp likely
+errnos it before supervisor. Fix32 LD_PRELOAD lib also
+interposes sigaction(), faking success for 34, forwarding
+others raw. Marker `p7-fix32-sig34b`.
