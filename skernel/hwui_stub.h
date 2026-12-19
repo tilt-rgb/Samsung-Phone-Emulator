@@ -99,6 +99,50 @@ static int ret_false(void) { return 0; }
 static int ret_zero(void) { return 0; }
 static int ret_one(void) { return 1; }
 static int ret_weight(void) { return 400; }
+
+/* fix77: Font.getStyle() unpacks nGetPackedStyle (weight = packed &
+ * 0xFFFF, italic = bit16; proven in guest framework dex
+ * FontFileUtil.unpackWeight/unpackItalic). The generic ret_zero made
+ * every Font weight 0 -> FontStyle ctor threw in
+ * Typeface.loadPreinstalledSystemFontMap, killing system_server
+ * (fix75/76; seeding font files could not help, the native is a
+ * stub). Font$Builder.nBuild receives the real weight/slant the Java
+ * side computed (args: builder, buffer, path, locale, weight, slant,
+ * ttcIndex); stash packed style in the dummy object (slot 2, after
+ * vtable+refcount) and return it from nGetPackedStyle. A fixed 400
+ * would collide in FontFamily$Builder.addFont duplicate-style check
+ * (sans-serif has 18 weight/slant combos). */
+static long font_obj_with_packed(int weight, int slant) {
+    long* obj = (long*)dummy_obj();
+    if (weight < 1 || weight > 1000) weight = 400;
+    obj[2] = weight | (slant ? 0x10000 : 0);
+    return (long)obj;
+}
+static long font_builder_nbuild(void* env, void* clazz, long builder,
+                                void* buffer, void* path, void* locale,
+                                int weight, int slant, int ttc) {
+    (void)env; (void)clazz; (void)builder; (void)buffer; (void)path;
+    (void)locale; (void)ttc;
+    return font_obj_with_packed(weight, slant);
+}
+static long font_builder_nclone(void* env, void* clazz, long a, long b,
+                                int weight, int slant, int ttc) {
+    (void)env; (void)clazz; (void)a; (void)b; (void)ttc;
+    return font_obj_with_packed(weight, slant);
+}
+static int font_packed_style(void* env, void* clazz, long ptr) {
+    (void)env; (void)clazz;
+    long base = (long)dummy_arena;
+    if (ptr >= base && ptr < base + (long)sizeof(dummy_arena)) {
+        long packed = ((long*)ptr)[2];
+        if (packed & 0xFFFF) return (int)packed;
+    }
+    return 400;
+}
+static long font_clone_font(void* env, void* clazz, long ptr) {
+    int packed = font_packed_style(env, clazz, ptr);
+    return font_obj_with_packed(packed & 0xFFFF, packed & 0x10000);
+}
 static long ret_dummy(void) { return (long)dummy_obj(); }
 static long ret_finalizer(void) { return (long)(void*)noop_finalizer; }
 static float ret_float0(void) { return 0.0f; }

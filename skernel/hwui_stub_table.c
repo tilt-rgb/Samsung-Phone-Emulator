@@ -611,12 +611,12 @@ static const JNINativeMethod m_android_graphics_animation_NativeInterpolatorFact
 };
 static const JNINativeMethod m_android_graphics_fonts_Font_Builder[] = {
     {"nAddAxis", "(JIF)V", (void*)ret_void},
-    {"nBuild", "(JLjava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/String;IZI)J", (void*)ret_dummy},
-    {"nClone", "(JJIZI)J", (void*)ret_dummy},
+    {"nBuild", "(JLjava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/String;IZI)J", (void*)font_builder_nbuild},
+    {"nClone", "(JJIZI)J", (void*)font_builder_nclone},
     {"nInitBuilder", "()J", (void*)ret_dummy},
 };
 static const JNINativeMethod m_android_graphics_fonts_Font[] = {
-    {"nCloneFont", "(J)J", (void*)ret_dummy},
+    {"nCloneFont", "(J)J", (void*)font_clone_font},
     {"nGetAvailableFontSet", "()[J", (void*)ret_empty_long_array},
     {"nGetAxisCount", "(J)I", (void*)ret_zero},
     {"nGetAxisInfo", "(JI)J", (void*)ret_dummy},
@@ -627,7 +627,7 @@ static const JNINativeMethod m_android_graphics_fonts_Font[] = {
     {"nGetIndex", "(J)I", (void*)ret_zero},
     {"nGetLocaleList", "(J)Ljava/lang/String;", (void*)ret_empty_string},
     {"nGetMinikinFontPtr", "(J)J", (void*)ret_dummy},
-    {"nGetPackedStyle", "(J)I", (void*)ret_zero},
+    {"nGetPackedStyle", "(J)I", (void*)font_packed_style},
     {"nGetReleaseNativeFont", "()J", (void*)ret_dummy},
     {"nGetSourceId", "(J)I", (void*)ret_zero},
     {"nNewByteBuffer", "(J)Ljava/nio/ByteBuffer;", (void*)ret_null},

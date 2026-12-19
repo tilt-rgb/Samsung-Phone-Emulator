@@ -1311,3 +1311,29 @@ listing prefix/marker/fonts/p7-test in final APK,
 extraction simulation clean dir, zipalign -c ok, v2/v3
 sign, resources.arsc stored. Own source only, no guest
 fonts in repo.
+
+## P7 fix77 hwui stub Font packed style (Typeface weight)
+Device log fix76: fonts seeded (113 files) but same FATAL
+FontStyle "weight value must be [1,1000]" in
+Typeface.loadPreinstalledSystemFontMap -> SystemFonts
+buildSystemFallback -> Font.getStyle. Seeding could not help:
+cause proven in guest framework dex + stub table. Font.getStyle
+calls native Font.nGetPackedStyle and unpacks weight =
+packed & 0xFFFF, italic = bit16 (FontFileUtil.unpackWeight/
+unpackItalic bytecode). libhwui is our dummy stub (fix43) and
+nGetPackedStyle was generic ret_zero, so every Font weighed 0.
+Java side already computes real weight/slant in
+Font$Builder.build (analyzeStyle + setWeight) and passes them to
+nBuild(builder, buffer, path, locale, weight, slant, ttcIndex).
+Fix77: stub Font$Builder.nBuild/nClone stash packed style
+(weight | slant<<16) in the dummy object, nGetPackedStyle
+returns it, nCloneFont copies it; gen_hwui_stub.py special-cases
+the names so regeneration keeps this. A fixed 400 would collide
+in FontFamily$Builder.addFont duplicate-style check (sans-serif
+18 weight/slant combos). Marker p7-fix77-packedstyle, log bump
+fix77. Preload clang -fno-builtin, memset disasm byte loop no
+self-call, 31 exports. Supervisor musl 353504B, no glibc.
+Packaging as fix76 (tar 172MB, placeholder + stored injection,
+zipalign/apksigner same cert); verified tar listing in final
+APK (932 entries, rootfs/ prefix, marker, fonts, p7-test) and
+extraction simulation. Own source only, no guest fonts in repo.

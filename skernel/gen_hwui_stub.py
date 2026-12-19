@@ -26,6 +26,12 @@ STATS = "Landroid/graphics/GraphicsStatsService;"
 
 
 def impl_for(name, sig):
+    # fix77: Font packed style must carry real weight/slant (see
+    # hwui_stub.h); generic dummies kill system_server Typeface init.
+    if name == "nGetPackedStyle":
+        return "font_packed_style"
+    if name == "nCloneFont":
+        return "font_clone_font"
     ret = sig[sig.rindex(")") + 1:]
     if ret == "V":
         return "ret_void"
