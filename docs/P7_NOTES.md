@@ -357,3 +357,8 @@ Fix19 (all three) SIGSEGV. Missing class is in
 framework-connectivity-t.jar. Fix22 restores it (=fix19
 classpath) to confirm SIGSEGV and hunt crash. Marker
 `p7-fix22-all-jars`.
+
+## P7 fix23 verbose gc/class/jni
+Fix22 SIGSEGV after SemAffinityControl, check:jni silent.
+Fix23 adds -verbose:gc -verbose:class -verbose:jni to final
+app_process. Marker `p7-fix23-verbose`.

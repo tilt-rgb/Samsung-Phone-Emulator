@@ -130,7 +130,7 @@ timeout 25 /apex/com.android.art/bin/dalvikvm64 -Xuse-stderr-logger -Xallowinmem
 echo "P7 dalvikvm-runtimeinit exit=$?"
 cat /data/p7-dri.out
 { head -n 30 /data/p7-dri.err; echo P7-ERR-SNIP; tail -n 30 /data/p7-dri.err; } | while IFS= read -r l; do echo "P7-ERR dalvikvm-ri: $l"; done
-timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xcheck:jni -Xbootclasspath:$BOOTCLASSPATH /system/bin dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
+timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xcheck:jni -verbose:gc -verbose:class -verbose:jni -Xbootclasspath:$BOOTCLASSPATH /system/bin dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
 echo "P7 app_process exit=$?"
 cat /data/p7-app.out
 { head -n 60 /data/p7-app.err; echo P7-ERR-SNIP; tail -n 60 /data/p7-app.err; } | while IFS= read -r l; do echo "P7-ERR app_process: $l"; done
