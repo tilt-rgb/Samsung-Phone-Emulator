@@ -875,3 +875,21 @@ only), special-kind dup ADDFD failure falls back to continue,
 readlink/close_range stderr logs removed, getsockname log once.
 Close/close_range record clearing and getsockname ulen bound
 kept. Marker `p7-fix58-dupfix`, handler fix58. Own source only.
+
+## P7 fix59 fd tombstone /dev/null
+Fix58 log: all attempts complete, plain zygote Accepting
+command socket connections alive to timeout, zygote-ss
+forkSystemServer died "Unable to stat 4" again (record cleared
+on close in fix57, so no fstat fake). Guest fdsan
+fds_to_ignore still lists fd4 (libartpalette-system.so memfd
+opened by linker, closed, fdsan entry stale).
+FileDescriptorInfo fstats it, then allowlist-checks readlink
+path: no record -> Unable to stat (fix58), stale real path ->
+Not allowlisted (fix56). Fix59: closed NORMAL fd leaves a
+tombstone record naming /dev/null (in guest libandroid_runtime
+allowlist strings); fstat fake answers char device, readlink
+/proc/self/fd answers /dev/null, real fd stays closed, later
+open reusing the number overwrites the record, tombstone
+readlink only answers while real fd is gone (passthrough reuse
+falls through). close_range tombstones range likewise.
+Marker `p7-fix59-tombstone`, handler fix59. Own source only.

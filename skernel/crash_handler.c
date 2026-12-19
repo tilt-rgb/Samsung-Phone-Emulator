@@ -158,7 +158,7 @@ int sigaction(int sig,const void *act_,void *old_){
     struct bionic_sigaction *old=old_;
     if(sig==34){
         if(old)memset(old,0,sizeof(*old));
-        put("SKERNEL-CRASH sigaction(34) faked fix58\n");
+        put("SKERNEL-CRASH sigaction(34) faked fix59\n");
         return 0;
     }
     kv("SKERNEL-CRASH sigaction sig=",(unsigned long)sig);
@@ -189,29 +189,29 @@ static void putsafe(const char *s){put(s?s:"(null)");}
 int mount(const char *src,const char *tgt,const char *fstype,
           unsigned long flags,const void *data){
     (void)data;
-    put("SKERNEL-CRASH mount faked fix58 src=");putsafe(src);
+    put("SKERNEL-CRASH mount faked fix59 src=");putsafe(src);
     put(" tgt=");putsafe(tgt);
     put(" fstype=");putsafe(fstype);
     kv(" flags=",flags);
     return 0;
 }
 int umount2(const char *tgt,int flags){
-    put("SKERNEL-CRASH umount2 faked fix58 tgt=");putsafe(tgt);
+    put("SKERNEL-CRASH umount2 faked fix59 tgt=");putsafe(tgt);
     kv(" flags=",(unsigned long)(unsigned)flags);
     return 0;
 }
 int umount(const char *tgt){
-    put("SKERNEL-CRASH umount faked fix58 tgt=");putsafe(tgt);
+    put("SKERNEL-CRASH umount faked fix59 tgt=");putsafe(tgt);
     put("\n");
     return 0;
 }
 int setns(int fd,int nstype){
-    kv("SKERNEL-CRASH setns faked fix58 fd=",(unsigned long)fd);
+    kv("SKERNEL-CRASH setns faked fix59 fd=",(unsigned long)fd);
     kv("SKERNEL-CRASH setns nstype=",(unsigned long)nstype);
     return 0;
 }
 int chroot(const char *path){
-    put("SKERNEL-CRASH chroot faked fix58 path=");putsafe(path);
+    put("SKERNEL-CRASH chroot faked fix59 path=");putsafe(path);
     put("\n");
     return 0;
 }
@@ -221,5 +221,5 @@ __attribute__((constructor)) static void init(void){
     sigaction(SIGSEGV,&sa,0);
     sigaction(SIGBUS,&sa,0);
     sigaction(SIGABRT,&sa,0);
-    put("SKERNEL-CRASH handler installed fix58\n");
+    put("SKERNEL-CRASH handler installed fix59\n");
 }

@@ -1658,7 +1658,7 @@ static void respond_continue(int nfd, struct seccomp_notif *req) {
  * req.pid from seccomp-notify is a TID; tgid is the process. */
 #define MAX_TRACEE_FDS 64
 enum fd_kind { FDK_NORMAL, FDK_BINDER, FDK_SELINUX_ACCESS,
-               FDK_SELINUX_CONTEXT };
+               FDK_SELINUX_CONTEXT, FDK_TOMBSTONE };
 struct tracee {
     pid_t pid;  /* tid */
     pid_t tgid;
@@ -1846,6 +1846,44 @@ static void tracee_forget_fd(struct tracee *t, int fd) {
             if (s->fds[i].fd == fd) {
                 s->fds[i] = s->fds[--s->nfds];
                 i--;
+            }
+    }
+}
+/* fix59: a closed NORMAL fd leaves a tombstone record naming
+ * /dev/null. Guest fdsan still lists the fd in fds_to_ignore at
+ * nativeForkSystemServer (fd4 = libartpalette-system.so memfd,
+ * opened by the linker and closed, fdsan entry stale), and
+ * FileDescriptorInfo fstats it then allowlist-checks the
+ * readlink path: no record -> "Unable to stat 4" (fix58),
+ * stale real path -> "Not allowlisted" (fix56). /dev/null is
+ * in the guest allowlist (libandroid_runtime strings) and the
+ * fstat fake below answers char-device for it. The real fd
+ * stays closed; a later open reusing the number overwrites the
+ * record via record_fd_kind. Only fstat/readlink consult the
+ * tombstone; read/write/ioctl continue to the real EBADF. */
+static void tracee_tombstone_fd(struct tracee *t, int fd) {
+    int found = 0;
+    for (struct tracee *s = g_tracees; s; s = s->next) {
+        if (s->tgid != t->tgid) continue;
+        for (int i = 0; i < s->nfds; i++)
+            if (s->fds[i].fd == fd && s->fds[i].kind == FDK_NORMAL) {
+                s->fds[i].kind = FDK_TOMBSTONE;
+                snprintf(s->fds[i].path, PATH_MAX, "/dev/null");
+                found = 1;
+            }
+    }
+    if (!found) tracee_forget_fd(t, fd);
+}
+static void tracee_tombstone_fd_range(struct tracee *t, unsigned first,
+                                      unsigned last) {
+    for (struct tracee *s = g_tracees; s; s = s->next) {
+        if (s->tgid != t->tgid) continue;
+        for (int i = 0; i < s->nfds; i++)
+            if ((unsigned)s->fds[i].fd >= first &&
+                (unsigned)s->fds[i].fd <= last &&
+                s->fds[i].kind == FDK_NORMAL) {
+                s->fds[i].kind = FDK_TOMBSTONE;
+                snprintf(s->fds[i].path, PATH_MAX, "/dev/null");
             }
     }
 }
@@ -6302,6 +6340,13 @@ static void handle_path_op(int nfd, struct seccomp_notif *req,
         if (p && *p >= '0' && *p <= '9') {
             int fdnum = atoi(p);
             const char *fp = tracee_fd_path(t, fdnum);
+            /* fix59: tombstone only answers while the real fd is
+             * gone; if the number was reused by a passthrough
+             * open (no record), fall through to real readlink. */
+            if (fp && tracee_fd_kind(t, fdnum, NULL) == FDK_TOMBSTONE) {
+                int sfd = pidfd_getfd_from(t->tgid, fdnum);
+                if (sfd >= 0) { close(sfd); fp = NULL; }
+            }
             if (fp && fp[0]) {
                 size_t cap = req->data.args[3];
                 size_t n = strlen(fp);
@@ -7319,12 +7364,8 @@ static int supervise(int nfd, pid_t initial) {
                 if (remaining <= 1)
                     binder_proc_died(nfd, t->tgid);
             } else {
-                /* fix57: forget NORMAL records too. Memfd-delivered
-                 * libs are FDK_NORMAL; keeping their record after
-                 * close made fstat/readlink fake a stale guest
-                 * path (libartpalette-system.so on fd 4) that
-                 * nativeForkSystemServer's allowlist rejected. */
-                tracee_forget_fd(t, (int)req.data.args[0]);
+                /* fix59: tombstone, not forget (see helper). */
+                tracee_tombstone_fd(t, (int)req.data.args[0]);
             }
             respond_continue(nfd, &req);
         }
@@ -7335,7 +7376,7 @@ static int supervise(int nfd, pid_t initial) {
             unsigned last = (unsigned)req.data.args[1];
             unsigned flags = (unsigned)req.data.args[2];
             if (!(flags & 4))
-                tracee_forget_fd_range(t, first, last);
+                tracee_tombstone_fd_range(t, first, last);
             respond_continue(nfd, &req);
         }
         else if (nr == __NR_dup || nr == __NR_dup3 ||
@@ -7507,7 +7548,7 @@ static int supervise(int nfd, pid_t initial) {
                         st.st_uid = 0; st.st_gid = 0;
                         st.st_size = 0; st.st_nlink = 1;
                     }
-                    fprintf(stderr, "skernel: fstat fix58 pid=%d "
+                    fprintf(stderr, "skernel: fstat fix59 pid=%d "
                             "fd=%d record=%s real=failed mode=%o "
                             "faked\n", req.pid,
                             (int)req.data.args[0], fp,
