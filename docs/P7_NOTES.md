@@ -859,3 +859,19 @@ ulen. Host VM synthetic x86 guest (not device proof): readlink
 len=21 path=/dev/socket/zygote exact, dup/dup3=42/close_range
 ok. Marker `p7-fix57-fdrecords`, handler fix57. Own source
 only, no guest files in repo.
+
+## P7 fix58 dup regression / log spam
+Fix57 log: P4A/P5A/P6A PASS (libgui_test exit134 decStrong after
+PASS frames=90 is pre-existing, same in fix56), but run much
+slower (P6 frames110 vs 374) and P7 supervisor watchdog-killed
+120s during dalvikvm attempt, only 13469 syscalls, dalvikvm
+spinning mmap/mprotect/munmap/prctl SVMA. Fix57 changes that can
+stall/break guest: NORMAL dup/dup3 ADDFD-installed (dup3 SETFD
+onto occupied target can fail; pidfd_getfd+ADDFD per dup slow)
+and per-call stderr readlink/getsockname logging into the
+pipe->UI stream (linker readlinks per library). Fix58: NORMAL
+dup/dup3 not intercepted (kernel dup; dup3 target record cleared
+only), special-kind dup ADDFD failure falls back to continue,
+readlink/close_range stderr logs removed, getsockname log once.
+Close/close_range record clearing and getsockname ulen bound
+kept. Marker `p7-fix58-dupfix`, handler fix58. Own source only.

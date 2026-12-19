@@ -6306,8 +6306,9 @@ static void handle_path_op(int nfd, struct seccomp_notif *req,
                 size_t cap = req->data.args[3];
                 size_t n = strlen(fp);
                 if (n > cap) n = cap;
-                fprintf(stderr, "skernel: readlink fd fix57 pid=%d "
-                        "fd=%d -> %s\n", req->pid, fdnum, fp);
+                /* fix58: no per-call stderr log here; linker does
+                 * this per library and the pipe->UI stream stalls
+                 * the guest (fix57 run watchdog-killed in dalvikvm). */
                 if (child_write(req->pid, req->data.args[2], fp, n) < 0)
                     respond(nfd, req, 0, -EFAULT, 0);
                 else
@@ -7333,8 +7334,6 @@ static int supervise(int nfd, pid_t initial) {
             unsigned first = (unsigned)req.data.args[0];
             unsigned last = (unsigned)req.data.args[1];
             unsigned flags = (unsigned)req.data.args[2];
-            fprintf(stderr, "skernel: close_range fix57 pid=%d "
-                    "%u-%u flags=%u\n", req.pid, first, last, flags);
             if (!(flags & 4))
                 tracee_forget_fd_range(t, first, last);
             respond_continue(nfd, &req);
@@ -7352,13 +7351,21 @@ static int supervise(int nfd, pid_t initial) {
             } else if (nr == __NR_dup3 &&
                        req.data.args[0] == req.data.args[1]) {
                 respond(nfd, &req, (int)req.data.args[0], 0, 0);
+            } else if (kind == FDK_NORMAL) {
+                /* fix58: do NOT intercept NORMAL dup/dup3.
+                 * fix57 ADDFD-installed every dup: dup3 SETFD onto
+                 * an occupied target can fail, and pidfd_getfd+
+                 * ADDFD per dup is slow. Kernel dup is correct;
+                 * only drop the dup3 target's stale record (the
+                 * new fd simply has no record, readlink falls
+                 * back to the real target). */
+                if (nr == __NR_dup3)
+                    tracee_forget_fd(t, (int)req.data.args[1]);
+                respond_continue(nfd, &req);
             } else {
-                /* fix57: dup/dup3 of NORMAL fds too, so the new
-                 * fd gets the source record and a dup3 overwrite
-                 * drops the target's stale record. */
                 int sfd = pidfd_getfd_from(t->tgid, (int)req.data.args[0]);
                 if (sfd < 0) {
-                    respond(nfd, &req, 0, sfd, 0);
+                    respond_continue(nfd, &req);
                 } else {
                     int newfd = nr == __NR_dup3 ? (int)req.data.args[1] : 0;
                     int cloexec = nr == __NR_dup3
@@ -7366,7 +7373,14 @@ static int supervise(int nfd, pid_t initial) {
                     int gfd = install_fd_into(nfd, &req, sfd, newfd,
                                               cloexec);
                     close(sfd);
-                    if (gfd < 0) respond(nfd, &req, 0, gfd, 0);
+                    /* fix58: ADDFD SETFD onto occupied dup3 target
+                     * may fail; fall back to kernel dup3 (record
+                     * for new fd is then absent, not stale). */
+                    if (gfd < 0) {
+                        if (nr == __NR_dup3)
+                            tracee_forget_fd(t, newfd);
+                        respond_continue(nfd, &req);
+                    }
                     else {
                         const char *fp = tracee_fd_path(
                             t, (int)req.data.args[0]);
@@ -7493,7 +7507,7 @@ static int supervise(int nfd, pid_t initial) {
                         st.st_uid = 0; st.st_gid = 0;
                         st.st_size = 0; st.st_nlink = 1;
                     }
-                    fprintf(stderr, "skernel: fstat fix57 pid=%d "
+                    fprintf(stderr, "skernel: fstat fix58 pid=%d "
                             "fd=%d record=%s real=failed mode=%o "
                             "faked\n", req.pid,
                             (int)req.data.args[0], fp,
@@ -7557,9 +7571,15 @@ static int supervise(int nfd, pid_t initial) {
                         offsetof(struct sockaddr_un, sun_path) +
                         strlen(out.sun_path) + 1);
                     socklen_t wlen = olen < cap ? olen : cap;
-                    fprintf(stderr, "skernel: %s fix57 pid=%d fd=%d "
-                            "-> %s\n", syscall_name(nr), req.pid,
-                            (int)req.data.args[0], out.sun_path);
+                    /* fix58: log once per process is enough */
+                    static int sockname_logged = 0;
+                    if (!sockname_logged) {
+                        sockname_logged = 1;
+                        fprintf(stderr, "skernel: %s fix58 pid=%d "
+                                "fd=%d -> %s\n", syscall_name(nr),
+                                req.pid, (int)req.data.args[0],
+                                out.sun_path);
+                    }
                     if (child_write(req.pid, req.data.args[1], &out,
                                     wlen) < 0 ||
                         child_write(req.pid, req.data.args[2], &olen,
