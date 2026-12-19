@@ -1663,3 +1663,52 @@ memset byte loop no self-call, 39 exports. Packaging as fix76-84
 (tar rootfs/ prefix 949 entries, placeholder + stored injection,
 zipalign ok, v2/v3 same cert, resources.arsc stored, tar listing
 inside final APK + extraction simulation ok). Own source only.
+
+## fix86: supervisor registry holds a strong+weak ref (AMS platform_compat)
+Device log fix85: SAME crash pc-off=0x1ebb0 fault -24 after
+"Memory class: 256", and NO "node ptr reuse" -- fix85 reuse
+hypothesis dead. Sequence: addService(platform_compat) node=7,
+checkService(platform_compat) same node/ptr, crash; no
+"handle back to owner" because the checkService reply is built
+by the supervisor registry itself (parcel_wr_binder owner==to
+-> BINDER_TYPE_BINDER ptr/cookie + stability 12), not by parcel
+transform. Conversion proven correct: guest libbinder
+flattenBinder writes binder=getWeakRefs() at flat+8,
+cookie=BBinder* at flat+16 (disasm 0x7d7a8 stp), unflattenBinder
+reads cookie at flat+16, cbz null handled, then ldur
+[vtable-24] with *cookie=0. So the cookie object was dead, not
+mis-captured. Cause: the registry stored only the node id and
+never queued BR_INCREFS/BR_ACQUIRE to the owner -- the only
+acquire source was bhandle_for (first peer handle), which an
+own-process checkService never creates. Real servicemanager's
+handle makes the kernel acquire the node at addService.
+SystemServer has no PlatformCompat field (services.jar dex:
+33 instance fields, none compat; AMS has mPlatformCompat,
+assigned from the crashing getService cast), so after
+addService the Java Binder's only ref was a dead local;
+precise GC collected it, JavaBinder destroyed, vtable zeroed.
+Fix: bnode_registry_acquire/release -- registry holds
+strong+weak ref per stored node (addService incl. replace,
+registerForNotifications callback; released on
+tryUnregisterService, replace, unregisterForNotifications,
+which also now actually removes the callback). Totals include
+the registry ref so BR_RELEASE/BR_DECREFS queue only when
+holders and registry are both done. Acquire cmds deliver
+before the addService reply (cmds collect before txn in the
+same BR stream), so libbinder incStrongs before transact
+returns. Virtual owner-0 nodes skipped. Diagnostics log
+node/owner/refs/cookie_nonzero/ptr_eq_cookie, no raw cookie.
+Regression in binder_test (same-process addService ->
+BR_INCREFS+BR_ACQUIRE, checkService -> local BINDER ptr/cookie
+verbatim, tryUnregisterService -> BR_RELEASE+BR_DECREFS;
+also fixed stale resumed-registry count 4->5 after fix84
+apexservice). Host x86_64 supervisor + binder_test: before
+fix increfs +0/acquire +0 reproduced, after fix
+BINDER_TEST PASSED (36 ok). Marker p7-fix86-registryref, log
+bump fix86. Supervisor musl static-pie 355840B no glibc;
+preload clang -fno-builtin -mno-outline-atomics, memset byte
+loop no self-call in disasm, exports 39 identical, no
+DT_NEEDED. Packaging as fix76-85 (tar rootfs/ prefix 949
+entries, placeholder + stored injection, zipalign ok, v2/v3
+same cert, resources.arsc stored, tar listing inside final
+APK + extraction simulation ok). Own source only.

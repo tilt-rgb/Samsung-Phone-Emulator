@@ -2599,6 +2599,9 @@ struct bnode {
     int virt; /* 0 = guest node; else supervisor virtual service kind
                  (VIRT_* below, P4b SurfaceFlinger subset) */
     int strong_total, weak_total;
+    int registry_refs; /* fix86: supervisor-registry strong+weak
+                          refs (addService / notification callback),
+                          like the real servicemanager's handle */
     struct bnode *next;
 };
 struct bhandle {
@@ -2770,7 +2773,7 @@ static struct bnode *bnode_get(pid_t owner, int domain, uint64_t ptr,
          * [cookie_vtable-24] (fault -24, libbinder+0x7dbb0).
          * A different cookie is a different object: fall through
          * and create a fresh node; old handles keep the old id. */
-        fprintf(stderr, "binder: node ptr reuse fix85 owner=%d "
+        fprintf(stderr, "binder: node ptr reuse fix86 owner=%d "
                 "domain=%d ptr=%#llx old_cookie=%#llx "
                 "new_cookie=%#llx old_node=%lld\n",
                 owner, domain, (unsigned long long)ptr,
@@ -3221,7 +3224,7 @@ static void binder_transform_parcel(int nfd, struct bwaiter *w,
                 continue;
             }
             if (node->owner == to->tgid) {
-                fprintf(stderr, "binder: handle back to owner fix85 "
+                fprintf(stderr, "binder: handle back to owner fix86 "
                         "node=%lld owner=%d ptr=%#llx cookie=%#llx\n",
                         (long long)node->id, node->owner,
                         (unsigned long long)node->ptr,
@@ -3596,6 +3599,65 @@ static void parcel_wr_fd(struct parcel_wr *w, int install_idx) {
     parcel_wr_bytes(w, &o, sizeof(o));
 }
 
+/* fix86: the supervisor registry must hold a strong+weak ref on
+ * every node it stores, exactly like the real servicemanager's
+ * handle does through the kernel (BR_INCREFS+BR_ACQUIRE to the
+ * owner at addService, BR_RELEASE+BR_DECREFS when the last ref
+ * goes). Without it, a Java Binder whose only Java ref was a
+ * dead local (SystemServer's PlatformCompat: no field, precise
+ * GC liveness ends after addService) is collected, its
+ * JavaBinder destroyed, and a later own-process checkService
+ * reply (BINDER_TYPE_BINDER ptr/cookie, conversion itself
+ * correct) hands AMS a cookie whose vtable word is zeroed ->
+ * Parcel::unflattenBinder SIGSEGV fault -24 (fix84/fix85 logs,
+ * no node-ptr reuse: the node was right, the object was dead).
+ * Totals include the registry ref so binder_ref_change only
+ * queues BR_RELEASE/BR_DECREFS when holders AND registry are
+ * done. Virtual (owner 0) nodes need no ref. */
+static void bnode_registry_acquire(int nfd, struct bnode *node) {
+    if (!node || node->virt || node->owner == 0 || !node->alive)
+        return;
+    node->registry_refs++;
+    node->strong_total++;
+    node->weak_total++;
+    struct bproc *owner = bproc_get(node->owner, node->domain, 0);
+    fprintf(stderr, "binder: registry acquire fix86 node=%lld "
+            "owner=%d refs=%d cookie_nonzero=%d ptr_eq_cookie=%d\n",
+            (long long)node->id, node->owner, node->registry_refs,
+            node->cookie != 0, node->ptr == node->cookie);
+    if (!owner || !owner->alive) return;
+    bproc_queue_ptr_cookie(owner, BR_INCREFS, node->ptr, node->cookie);
+    bproc_queue_ptr_cookie(owner, BR_ACQUIRE, node->ptr, node->cookie);
+    /* deliver now if a waiter exists: cmds collect before the
+     * addService reply in the same BR stream, so the owner's
+     * libbinder incStrongs before the transact returns */
+    binder_try_deliver(nfd, owner);
+}
+static void bnode_registry_release(int nfd, struct bnode *node) {
+    if (!node || node->virt || node->owner == 0 ||
+        node->registry_refs <= 0)
+        return;
+    node->registry_refs--;
+    int prev_strong = node->strong_total;
+    int prev_weak = node->weak_total;
+    node->strong_total--;
+    node->weak_total--;
+    fprintf(stderr, "binder: registry release fix86 node=%lld "
+            "owner=%d refs=%d strong_total=%d weak_total=%d\n",
+            (long long)node->id, node->owner, node->registry_refs,
+            node->strong_total, node->weak_total);
+    if (!node->alive) return;
+    struct bproc *owner = bproc_get(node->owner, node->domain, 0);
+    if (!owner || !owner->alive) return;
+    if (prev_strong > 0 && node->strong_total <= 0)
+        bproc_queue_ptr_cookie(owner, BR_RELEASE, node->ptr,
+                               node->cookie);
+    if (prev_weak > 0 && node->weak_total <= 0)
+        bproc_queue_ptr_cookie(owner, BR_DECREFS, node->ptr,
+                               node->cookie);
+    binder_try_deliver(nfd, owner);
+}
+
 static struct bservice *bservice_find(const char *name) {
     for (struct bservice *s = g_bservices; s; s = s->next)
         if (!strcmp(s->name, name)) return s;
@@ -3633,7 +3695,7 @@ static void binder_registry_txn(int nfd, struct bproc *from,
                 txn->code == 1 ? "get" : "check", name,
                 node ? "found" : "null");
         if (node)
-            fprintf(stderr, "binder: %sService(%s) fix85 node=%lld "
+            fprintf(stderr, "binder: %sService(%s) fix86 node=%lld "
                     "owner=%d ptr=%#llx cookie=%#llx\n",
                     txn->code == 1 ? "get" : "check", name,
                     (long long)node->id, node->owner,
@@ -3666,10 +3728,16 @@ static void binder_registry_txn(int nfd, struct bproc *from,
                 s->next = g_bservices;
                 g_bservices = s;
             }
-            s->node = node->id;
+            if (s->node != node->id) {
+                /* fix86: registry ref moves to the new node */
+                struct bnode *old = bnode_by_id(s->node);
+                bnode_registry_acquire(nfd, node);
+                if (old) bnode_registry_release(nfd, old);
+                s->node = node->id;
+            }
             fprintf(g_log, "  binder: addService(%s) owner %d\n", name,
                     node->owner);
-            fprintf(stderr, "binder: addService(%s) fix85 node=%lld "
+            fprintf(stderr, "binder: addService(%s) fix86 node=%lld "
                     "owner=%d ptr=%#llx cookie=%#llx\n", name,
                     (long long)node->id, node->owner,
                     (unsigned long long)node->ptr,
@@ -3736,12 +3804,30 @@ static void binder_registry_txn(int nfd, struct bproc *from,
                     node = bnode_get(from->tgid, 0, o.u.binder, o.cookie, o.flags);
             }
         }
+        if (txn->code == 6 && node) {
+            /* fix86: unregister drops the callback + registry ref
+             * (previously the callback entry leaked forever) */
+            struct bcallback **cpp = &g_bcallbacks;
+            while (*cpp) {
+                if (!strcmp((*cpp)->name, name) &&
+                    (*cpp)->node == node->id) {
+                    struct bcallback *dead = *cpp;
+                    *cpp = dead->next;
+                    free(dead);
+                    bnode_registry_release(nfd, node);
+                    break;
+                }
+                cpp = &(*cpp)->next;
+            }
+        }
         if (txn->code == 5 && node) {
             struct bcallback *cb = calloc(1, sizeof(*cb));
             snprintf(cb->name, sizeof(cb->name), "%s", name);
             cb->node = node->id;
             cb->next = g_bcallbacks;
             g_bcallbacks = cb;
+            /* fix86: servicemanager holds the callback binder */
+            bnode_registry_acquire(nfd, node);
             /* if already registered, fire immediately */
             struct bservice *s = bservice_find(name);
             struct bnode *svc = s ? bnode_by_id(s->node) : NULL;
@@ -3783,6 +3869,8 @@ static void binder_registry_txn(int nfd, struct bproc *from,
             struct bservice **pp = &g_bservices;
             while (*pp && *pp != s) pp = &(*pp)->next;
             if (*pp) *pp = s->next;
+            /* fix86: drop the registry ref with the entry */
+            bnode_registry_release(nfd, bnode_by_id(s->node));
             free(s);
             removed = 1;
         }
@@ -4955,14 +5043,14 @@ static void binder_virt_txn(int nfd, struct bproc *from,
                 int32_t total = (int32_t)(w.size - start);
                 memcpy(w.data + start, &total, 4);
             }
-            fprintf(stderr, "apex: get%sPackages fix85 -> 4 "
+            fprintf(stderr, "apex: get%sPackages fix86 -> 4 "
                     "rootfs APEX\n",
                     txn->code == 7 ? "Active" : "All");
         } else if (txn->code == 4) {
             parcel_wr_i32(&w, 0); /* getSessions: empty array */
-            fprintf(stderr, "apex: getSessions fix85 -> empty\n");
+            fprintf(stderr, "apex: getSessions fix86 -> empty\n");
         } else {
-            fprintf(stderr, "apex: IApexService code %u fix85 "
+            fprintf(stderr, "apex: IApexService code %u fix86 "
                     "ok reply\n", txn->code);
         }
     } else if (node->virt == VIRT_SF &&
@@ -7358,7 +7446,7 @@ static int make_init_socket(const char *guest_path) {
     }
     close(s);
     fprintf(stderr,
-            "skernel: init socket %s fd=%d abstract=%s fix85 backlog=128\n",
+            "skernel: init socket %s fd=%d abstract=%s fix86 backlog=128\n",
             guest_path, hi, un.sun_path + 1);
     return hi;
 }
@@ -7512,7 +7600,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
     if (len < sizeof(sa_family_t) ||
         child_read(req->pid, req->data.args[1], &un, len) < 0) {
         fprintf(stderr,
-                "skernel: unix %s fix85 pid=%d sockaddr read failed "
+                "skernel: unix %s fix86 pid=%d sockaddr read failed "
                 "len=%zu -> ECONNREFUSED (not leaked to host)\n",
                 is_bind ? "bind" : "connect", req->pid, len);
         respond(nfd, req, 0, -ECONNREFUSED, 0);
@@ -7540,7 +7628,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
             if (g_unix_log_count < 10) {
                 g_unix_log_count++;
                 fprintf(stderr,
-                        "skernel: unix %s fix85 pid=%d abstract @%s "
+                        "skernel: unix %s fix86 pid=%d abstract @%s "
                         "-> host namespace (unknown name)\n",
                         is_bind ? "bind" : "connect", req->pid, name);
             }
@@ -7549,7 +7637,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
         }
         snprintf(guest_abs, sizeof(guest_abs), "/dev/socket/%s", name);
         fprintf(stderr,
-                "skernel: unix %s fix85 pid=%d abstract @%s "
+                "skernel: unix %s fix86 pid=%d abstract @%s "
                 "translated to %s\n",
                 is_bind ? "bind" : "connect", req->pid, name,
                 guest_abs);
@@ -7586,7 +7674,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
     int sfd = pidfd_getfd_from(t->tgid, (int)req->data.args[0]);
     if (sfd < 0) {
         fprintf(stderr,
-                "skernel: unix %s fix85 pid=%d %s pidfd_getfd "
+                "skernel: unix %s fix86 pid=%d %s pidfd_getfd "
                 "failed: %s\n",
                 is_bind ? "bind" : "connect", req->pid, guest_abs,
                 strerror(-sfd));
@@ -7608,10 +7696,10 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
         g_unix_log_count < 60) {
         g_unix_log_count++;
         fprintf(stderr,
-                "skernel: unix %s fix85 pid=%d %s -> abstract %s : %s%s\n",
+                "skernel: unix %s fix86 pid=%d %s -> abstract %s : %s%s\n",
                 is_bind ? "bind" : "connect", req->pid, guest_abs,
                 hun.sun_path + 1, r == 0 ? "ok" : strerror(e),
-                alias ? " (alias fix85)" : "");
+                alias ? " (alias fix86)" : "");
     }
     if (r == 0) respond(nfd, req, 0, 0, 0);
     else respond(nfd, req, 0, -e, 0);
@@ -8168,7 +8256,7 @@ static int supervise(int nfd, pid_t initial) {
             if (kind != FDK_BINDER) {
                 respond_continue(nfd, &req);
             } else if (req.data.args[1] > BINDER_MMAP_SIZE) {
-                fprintf(stderr, "skernel: binder mmap fix85 pid=%d "
+                fprintf(stderr, "skernel: binder mmap fix86 pid=%d "
                         "%llu bytes domain %d -> -EINVAL (over slot)\n",
                         req.pid,
                         (unsigned long long)req.data.args[1], domain);
@@ -8190,7 +8278,7 @@ static int supervise(int nfd, pid_t initial) {
                 static int binder_mmap_logged;
                 if (binder_mmap_logged < 20) {
                     binder_mmap_logged++;
-                    fprintf(stderr, "skernel: binder mmap fix85 "
+                    fprintf(stderr, "skernel: binder mmap fix86 "
                             "pid=%d domain %d %llu bytes -> slot "
                             "%#lx ok\n", req.pid, domain,
                             (unsigned long long)req.data.args[1],
@@ -8257,7 +8345,7 @@ static int supervise(int nfd, pid_t initial) {
                 peercred_logged = 1;
                 fprintf(stderr,
                         "skernel: getsockopt SO_PEERCRED faked "
-                        "fix85 pid=%d -> uid=1000\n", req.pid);
+                        "fix86 pid=%d -> uid=1000\n", req.pid);
             }
             child_write(req.pid, req.data.args[3], &cred,
                         sizeof(cred));
@@ -8270,7 +8358,7 @@ static int supervise(int nfd, pid_t initial) {
             if ((int)req.data.args[0] == g_zygote_sock_fd ||
                 (int)req.data.args[0] == g_usap_sock_fd)
                 fprintf(stderr,
-                        "skernel: accept fix85 pid=%d on init "
+                        "skernel: accept fix86 pid=%d on init "
                         "socket fd=%d\n",
                         req.pid, (int)req.data.args[0]);
             respond_continue(nfd, &req);
@@ -8752,7 +8840,7 @@ static void props_init(void) {
         }
         prop_set("ro.zygote", "zygote64", 1);
         fprintf(stderr,
-                "skernel: 64-only props fix85 ro.zygote=%s "
+                "skernel: 64-only props fix86 ro.zygote=%s "
                 "abilist=%s abilist32='%s'\n",
                 prop_get("ro.zygote"),
                 prop_get("ro.product.cpu.abilist"),

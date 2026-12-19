@@ -196,6 +196,10 @@ static void queue_cmd(uint32_t bc, const void *arg, size_t arglen) {
     }
 }
 static uint64_t g_dead_cookie_seen;
+/* fix86: count ptr_cookie ref BRs (INCREFS/ACQUIRE/RELEASE/DECREFS)
+ * and remember the last ptr/cookie, for the registry-ref test. */
+static int g_ref_br_count[4];
+static uint64_t g_ref_br_ptr, g_ref_br_cookie;
 
 /* Strict BR stream validator, mimicking libbinder talkWithDriver
  * parsing: every command must be known, exactly sized, and the
@@ -270,6 +274,10 @@ static size_t handle_br(const unsigned char *r, size_t len,
         br == BR_DECREFS) {
         struct binder_ptr_cookie pc;
         memcpy(&pc, r + 4, sizeof(pc));
+        g_ref_br_count[br == BR_INCREFS ? 0 : br == BR_ACQUIRE ? 1 :
+                       br == BR_RELEASE ? 2 : 3]++;
+        g_ref_br_ptr = pc.ptr;
+        g_ref_br_cookie = pc.cookie;
         if (br == BR_INCREFS) queue_cmd(BC_INCREFS_DONE, &pc, sizeof(pc));
         if (br == BR_ACQUIRE) queue_cmd(BC_ACQUIRE_DONE, &pc, sizeof(pc));
         return 4 + sizeof(pc);
@@ -1075,6 +1083,83 @@ int main(int argc, char **argv) {
     }
     CHECK(rc == 0 && nullbinder == 0, "checkService missing -> null");
 
+    /* fix86 regression: addService of an OWN binder, then
+     * checkService from the same process (AMS platform_compat
+     * shape). The supervisor registry must hold a strong+weak
+     * ref like the real servicemanager handle does: owner gets
+     * BR_INCREFS+BR_ACQUIRE at addService (else a Java Binder
+     * whose only ref was a dead local is GC'd, its JavaBinder
+     * destroyed, and the BINDER_TYPE_BINDER reply cookie points
+     * at a zeroed vtable), checkService returns the local
+     * BINDER ptr/cookie verbatim, and tryUnregisterService
+     * drops the ref with BR_RELEASE+BR_DECREFS. */
+    {
+        static char self_obj, self_cookie_obj;
+        uint64_t self_ptr = (uint64_t)&self_obj;
+        uint64_t self_cookie = (uint64_t)&self_cookie_obj;
+        int before[4];
+        memcpy(before, g_ref_br_count, sizeof(before));
+        memset(&in, 0, sizeof(in));
+        p_token(&in, "android.os.IServiceManager");
+        p_string16(&in, "test.self");
+        p_binder_obj(&in, self_ptr, self_cookie);
+        p_i32(&in, 0); /* allowIsolated */
+        p_i32(&in, 8); /* dumpPriority DEFAULT */
+        rc = transact(0, 3, &in, &reply, 0);
+        CHECK(rc == 0 && g_ref_br_count[0] == before[0] + 1 &&
+              g_ref_br_count[1] == before[1] + 1 &&
+              g_ref_br_ptr == self_ptr &&
+              g_ref_br_cookie == self_cookie,
+              "addService own binder -> BR_INCREFS+BR_ACQUIRE "
+              "(increfs %+d acquire %+d)",
+              g_ref_br_count[0] - before[0],
+              g_ref_br_count[1] - before[1]);
+        memset(&in, 0, sizeof(in));
+        p_token(&in, "android.os.IServiceManager");
+        p_string16(&in, "test.self");
+        rc = transact(0, 2, &in, &reply, 0);
+        struct flat_binder_object so = { 0 };
+        if (rc == 0 && reply.noffsets >= 1)
+            memcpy(&so, reply.data + reply.offsets[0], sizeof(so));
+        CHECK(rc == 0 && so.type == BINDER_TYPE_BINDER &&
+              so.u.binder == self_ptr && so.cookie == self_cookie,
+              "checkService own service -> local BINDER ptr/cookie");
+        memcpy(before, g_ref_br_count, sizeof(before));
+        memset(&in, 0, sizeof(in));
+        p_token(&in, "android.os.IServiceManager");
+        p_string16(&in, "test.self");
+        p_binder_obj(&in, self_ptr, self_cookie);
+        rc = transact(0, 13, &in, &reply, 0);
+        /* release cmds may arrive after the reply; drain briefly */
+        for (int iter = 0; iter < 20 &&
+             (g_ref_br_count[2] == before[2] ||
+              g_ref_br_count[3] == before[3]); iter++) {
+            unsigned char w[4096];
+            memcpy(w, g_pending, g_pending_len);
+            size_t wlen = g_pending_len;
+            g_pending_len = 0;
+            struct pollfd pfd = { .fd = g_fd, .events = POLLIN };
+            if (wlen == 0 && poll(&pfd, 1, 200) <= 0) break;
+            size_t rused = 0;
+            if (write_read(w, wlen, g_rbuf, sizeof(g_rbuf),
+                           &rused) < 0)
+                break;
+            size_t pos = 0;
+            while (pos + 4 <= rused) {
+                int d = 0;
+                struct parcel dummy = { 0 };
+                pos += handle_br(g_rbuf + pos, rused - pos, &dummy, &d);
+            }
+            if (rused == 0) usleep(5000);
+        }
+        CHECK(rc == 0 && g_ref_br_count[2] == before[2] + 1 &&
+              g_ref_br_count[3] == before[3] + 1,
+              "tryUnregisterService -> BR_RELEASE+BR_DECREFS "
+              "(release %+d decrefs %+d)",
+              g_ref_br_count[2] - before[2],
+              g_ref_br_count[3] - before[3]);
+    }
+
     /* getService test.echo -> handle */
     memset(&in, 0, sizeof(in));
     p_token(&in, "android.os.IServiceManager");
@@ -1255,10 +1340,10 @@ int main(int argc, char **argv) {
             if (strcmp(name, "skernel.producer") == 0) producer_found = 1;
         }
     }
-    /* P4b/P5a: supervisor pre-registers virtual SurfaceFlinger and
-     * skernel.producer, so the resumed registry lists exactly
-     * those two services. */
-    CHECK(rc == 0 && count == 4 && sf_found && producer_found,
+    /* Supervisor pre-registers virtual SurfaceFlinger(+AIDL),
+     * skernel.producer, media.audio_policy and (fix84)
+     * apexservice: resumed registry lists exactly those five. */
+    CHECK(rc == 0 && count == 5 && sf_found && producer_found,
           "registry resumes after claimer death count=%d sf=%d "
           "producer=%d", count, sf_found, producer_found);
     /* property_service v2 setprop (supervisor fake init socket);
