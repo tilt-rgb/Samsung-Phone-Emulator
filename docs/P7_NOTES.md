@@ -1226,3 +1226,37 @@ Preload log bump only, clang -fno-builtin (fix69 lesson),
 memset disasm byte loop, 31 exports identical. Supervisor
 musl recompiled, no glibc. p7-test P7-KEY fix73. Marker
 `p7-fix73-bindermmap`, handler fix73. Own source only.
+
+## P7 fix74 SystemServiceRegistry APEX initializer jars
+MILESTONE fix73 log: binder mmap 2088960 ok, no ProcessState
+F, child 4213 "SystemServer I Entered the Android system
+server!", SYSTEM_SERVER_START, BOOT_PROGRESS_SYSTEM_RUN.
+Then main thread FATAL: SystemServiceRegistry failed
+initialization, NoClassDefFoundError boot class loader, no
+stack trace. Cause PROVEN by dex scan (python, defined-class
+index of every BOOTCLASSPATH jar vs type/field/method refs
+in SystemServiceRegistry.<clinit>): exactly two referenced
+classes are defined in NO boot jar --
+android.uwb.UwbFrameworkInitializer and
+com.samsung.android.shell.ShellFrameworkInitializer. Both
+live in APEX javalib jars absent from rootfs:
+framework-uwb.jar (com.android.uwb.capex payload, ext4,
+debugfs dump) and framework-samsung-shell.jar
+(com.samsung.android.shell.apex payload, EROFS,
+fsck.erofs --extract). Real device gets them via APEX
+bootclasspath fragments; our hand-built BOOTCLASSPATH did
+not. Fix74 adds both jars to rootfs + BOOTCLASSPATH.
+Anticipation (named, not proven): also added the real
+systemserverclasspath.pb jars missing from rootfs
+(com.android.location.provider, knoxanalyticssdk, mcfsdk,
+uibc_java, semwifi-service, ssrm; services.jar already in)
+to rootfs + BOOTCLASSPATH, same pattern as services.jar
+fix18, since bootstrap services may reference them and
+there is no systemserver classloader here. Initializers'
+own clinit refs and SystemServer clinit refs all resolve
+against the new classpath (dex scan). Preload log bump,
+clang -fno-builtin (fix69 lesson), memset disasm byte
+loop no self-call, 31 exports. Supervisor musl recompiled
+353504B, no glibc. p7-test P7-KEY fix74. Marker
+`p7-fix74-ssregistry`, handler fix74, rootfs 823 entries.
+Own source only, no guest jars in repo.
