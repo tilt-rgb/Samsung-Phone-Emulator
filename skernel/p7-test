@@ -72,7 +72,7 @@ echo "P7-TRY app_process64"
 # missing class is a framework dependency, not Hello. Put
 # hello in BOTH env and option, and -verbose:class so DIAG
 # tail shows last classes loaded before the failure.
-export BOOTCLASSPATH=$BOOTCLASSPATH:/system/framework/skernel-hello.jar:/system/framework/services.jar:/system/framework/android.net.ipsec.ike.jar:/system/framework/conscrypt.jar:/system/framework/framework-adservices.jar:/system/framework/framework-appsearch.jar:/system/framework/framework-bluetooth.jar:/system/framework/framework-configinfrastructure.jar:/system/framework/framework-connectivity.jar:/system/framework/framework-devicelock.jar:/system/framework/framework-healthfitness.jar:/system/framework/framework-lifeguard.jar:/system/framework/framework-mediaprovider.jar:/system/framework/framework-ondevicepersonalization.jar:/system/framework/framework-permission-s.jar:/system/framework/framework-permission.jar:/system/framework/framework-scheduling.jar:/system/framework/framework-sdkextensions.jar:/system/framework/framework-sdksandbox.jar:/system/framework/framework-statsd.jar:/system/framework/framework-tethering.jar:/system/framework/framework-virtualization.jar:/system/framework/framework-wifi.jar:/system/framework/updatable-media.jar
+export BOOTCLASSPATH=$BOOTCLASSPATH:/system/framework/skernel-hello.jar:/system/framework/services.jar:/system/framework/android.net.ipsec.ike.jar:/system/framework/conscrypt.jar:/system/framework/framework-adservices.jar:/system/framework/framework-appsearch.jar:/system/framework/framework-bluetooth.jar:/system/framework/framework-configinfrastructure.jar:/system/framework/framework-connectivity-t.jar:/system/framework/framework-connectivity.jar:/system/framework/framework-devicelock.jar:/system/framework/framework-healthfitness.jar:/system/framework/framework-lifeguard.jar:/system/framework/framework-mediaprovider.jar:/system/framework/framework-ondevicepersonalization.jar:/system/framework/framework-permission-s.jar:/system/framework/framework-permission.jar:/system/framework/framework-scheduling.jar:/system/framework/framework-sdkextensions.jar:/system/framework/framework-sdksandbox.jar:/system/framework/framework-statsd.jar:/system/framework/framework-tethering.jar:/system/framework/framework-virtualization.jar:/system/framework/framework-wifi.jar:/system/framework/updatable-media.jar
 # fix10: -classpath is NOT an app_process vm option. The
 # option loop stops at the first non-dash arg, so the jar
 # path became cmd-dir, /system/bin became the class name and
@@ -130,9 +130,9 @@ timeout 25 /apex/com.android.art/bin/dalvikvm64 -Xuse-stderr-logger -Xallowinmem
 echo "P7 dalvikvm-runtimeinit exit=$?"
 cat /data/p7-dri.out
 { head -n 30 /data/p7-dri.err; echo P7-ERR-SNIP; tail -n 30 /data/p7-dri.err; } | while IFS= read -r l; do echo "P7-ERR dalvikvm-ri: $l"; done
-timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH /system/bin dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
+timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xcheck:jni -Xbootclasspath:$BOOTCLASSPATH /system/bin dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
 echo "P7 app_process exit=$?"
 cat /data/p7-app.out
-{ head -n 12 /data/p7-app.err; echo P7-ERR-SNIP; tail -n 40 /data/p7-app.err; } | while IFS= read -r l; do echo "P7-ERR app_process: $l"; done
+{ head -n 60 /data/p7-app.err; echo P7-ERR-SNIP; tail -n 60 /data/p7-app.err; } | while IFS= read -r l; do echo "P7-ERR app_process: $l"; done
 if [ -f /data/p7-hello.txt ]; then echo "P7 file:"; cat /data/p7-hello.txt; fi
 echo "P7-TEST DONE"

@@ -350,3 +350,10 @@ Fix20 drops both from BOOTCLASSPATH. Marker
 Fix20 (apex only) NCDFE returned: missing class is in
 services.jar too. Fix21 = fix19 minus connectivity-t.
 Marker `p7-fix21-services-apex`.
+
+## P7 fix22 connectivity-t back
+Fix21 (services+apex, no connectivity-t) NCDFE again.
+Fix19 (all three) SIGSEGV. Missing class is in
+framework-connectivity-t.jar. Fix22 restores it (=fix19
+classpath) to confirm SIGSEGV and hunt crash. Marker
+`p7-fix22-all-jars`.
