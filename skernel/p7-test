@@ -121,6 +121,15 @@ timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilat
 echo "P7 app_process-slash exit=$?"
 cat /data/p7-slash.out
 tail -n 6 /data/p7-slash.err | while IFS= read -r l; do echo "P7-ERR app_process-slash: $l"; done
+# fix15: libandroid_runtime start() FindClass(RuntimeInit),
+# calls RuntimeInit.main (preForkInit/commonInit), then
+# Shutting down VM. NCDFE may be inside RuntimeInit.main
+# itself. Run it directly under dalvikvm boot-only.
+echo "P7-TRY dalvikvm-runtimeinit"
+timeout 25 /apex/com.android.art/bin/dalvikvm64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH com.android.internal.os.RuntimeInit >/data/p7-dri.out 2>/data/p7-dri.err
+echo "P7 dalvikvm-runtimeinit exit=$?"
+cat /data/p7-dri.out
+tail -n 12 /data/p7-dri.err | while IFS= read -r l; do echo "P7-ERR dalvikvm-ri: $l"; done
 timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH /system/bin dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
 echo "P7 app_process exit=$?"
 cat /data/p7-app.out

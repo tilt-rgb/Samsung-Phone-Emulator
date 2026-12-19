@@ -303,3 +303,10 @@ Marker `p7-fix13-app-options`.
 Env-only and -classpath pair also exit137. Fix14 tries
 --application flag and slash class name dev/skernel/Hello.
 Marker `p7-fix14-application-slash`.
+
+## P7 fix15 (fix14: application/slash also NCDFE)
+Disasm libandroid_runtime start(): FindClass(RuntimeInit),
+RuntimeInit.main, Shutting down VM. NCDFE may be inside
+RuntimeInit.main (preForkInit/commonInit dependencies).
+Fix15 runs RuntimeInit.main directly under dalvikvm boot-only.
+Marker `p7-fix15-dalvikvm-runtimeinit`.
