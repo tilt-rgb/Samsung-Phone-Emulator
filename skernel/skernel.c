@@ -4272,6 +4272,12 @@ static void sf_parse_buffer_data(int nfd, struct parcel_rd *r,
  * desiredHdrSdrRatio, cachingHint. Bools/bytes are i32 on wire. */
 static void sf_parse_layer_state(int nfd, struct parcel_rd *r,
                                  struct bproc *from) {
+    size_t ls_start = r->pos;
+    uint32_t surf_type = 0, surf_handle = 0;
+    if (r->pos + 12 <= r->size) {
+        memcpy(&surf_type, r->data + r->pos, 4);
+        memcpy(&surf_handle, r->data + r->pos + 8, 4);
+    }
     struct bnode *handle = rd_binder(r, from->tgid);
     int32_t layer_id = parcel_rd_i32(r);
     uint64_t what = (uint64_t)parcel_rd_i64(r);
@@ -4320,20 +4326,94 @@ static void sf_parse_layer_state(int nfd, struct parcel_rd *r,
     rd_skip(r, 16 + 16); /* bufferCrop, destinationFrame */
     rd_skip(r, 4 + 4); /* isTrustedOverlay, dropInputMode */
     int32_t has_buffer_data = parcel_rd_i32(r);
-    fprintf(g_log, "  sf: layerState handle=%s layerId=%d "
+    fprintf(g_log, "  sf: layerState start=%zu surfType=%08x "
+            "surfHandle=%u handle=%s layerId=%d "
             "what=%#llx transform=%u dataspace=%u api=%d "
             "bufferData=%d pos=%zu/%zu\n",
+            ls_start, surf_type, surf_handle,
             handle ? "yes" : "null", layer_id,
             (unsigned long long)what, transform, dataspace, api,
             has_buffer_data, r->pos, r->size);
-    fprintf(stderr, "sf: layerState layerId=%d what=%#llx "
-            "bufferData=%d pos=%zu/%zu\n", layer_id,
+    fprintf(stderr, "sf: layerState start=%zu surfType=%08x "
+            "surfHandle=%u layerId=%d what=%#llx "
+            "bufferData=%d pos=%zu/%zu\n", ls_start, surf_type,
+            surf_handle, layer_id,
             (unsigned long long)what, has_buffer_data,
             r->pos, r->size);
     if (has_buffer_data) sf_parse_buffer_data(nfd, r, from);
     rd_parcelable_skip(r); /* trustedPresentationThresholds */
     rd_parcelable_skip(r); /* trustedPresentationListener */
     rd_skip(r, 4 + 4 + 4); /* hdr ratios, cachingHint */
+}
+
+
+/* P6 fix6 fallback: if the layer_state parse presented nothing
+ * (fix4/fix5 device photos: handle=null what=0 bufferData=0, pos
+ * clamped at parcel end), locate the GraphicBuffer by its GB01
+ * magic inside the parcel and parse the BufferData tail from
+ * there (hasFence/fence/frameNumber/releaseListener), which is
+ * layout-stable regardless of where layer_state desynced.
+ * Presents the RGB565 memfd and sends the BLAST release so the
+ * queue keeps moving. */
+static void sf_scan_gb01(int nfd, struct parcel_rd *r,
+                         struct bproc *from) {
+    for (size_t off = 0; off + 92 <= r->size; off += 4) {
+        const int32_t *gb = (const int32_t *)(r->data + off);
+        if (gb[0] != 0x47423031 /*GB01*/) continue;
+        uint32_t w = (uint32_t)gb[1], h = (uint32_t)gb[2];
+        uint32_t stride = (uint32_t)gb[3];
+        int32_t format = gb[4];
+        if (!w || !h || w > 8192 || h > 8192 || stride < w ||
+            stride > 8192)
+            continue;
+        /* flattenable header (len,fds) precedes GB01 */
+        int32_t len = 0, fds = 0;
+        if (off >= 8) {
+            memcpy(&len, r->data + off - 8, 4);
+            memcpy(&fds, r->data + off - 4, 4);
+        }
+        size_t fd_off = off + (((size_t)(len > 0 ? len : 92) + 3) &
+                               ~(size_t)3);
+        int guest_fd = -1;
+        if (fds > 0 && fd_off + 24 <= r->size) {
+            struct binder_fd_object fo;
+            memcpy(&fo, r->data + fd_off, sizeof(fo));
+            if (fo.type == BINDER_TYPE_FD) guest_fd = (int)fo.fd;
+        }
+        uint64_t gb_id = ((uint64_t)(uint32_t)gb[7] << 32) |
+                         (uint32_t)gb[8];
+        struct parcel_rd t = { r->data, r->size,
+                               fd_off + (fds > 0 ? 24 : 0) };
+        int32_t has_fence = parcel_rd_i32(&t);
+        if (has_fence) rd_flattenable_skip(&t);
+        uint64_t frame_number = (uint64_t)parcel_rd_i64(&t);
+        struct bnode *listener = rd_binder(&t, from->tgid);
+        fprintf(g_log, "  sf: bufferData-scan gb01@%zu %ux%u "
+                "stride=%u fmt=%d bufferId=%llu guestFd=%d "
+                "frame=%llu listener=%s\n",
+                off, w, h, stride, format,
+                (unsigned long long)gb_id, guest_fd,
+                (unsigned long long)frame_number,
+                listener ? "yes" : "null");
+        fprintf(stderr, "sf: bufferData-scan gb01@%zu %ux%u "
+                "fmt=%d frame=%llu listener=%s\n",
+                off, w, h, format,
+                (unsigned long long)frame_number,
+                listener ? "yes" : "null");
+        if (guest_fd >= 0) {
+            int sfd = pidfd_getfd_from(from->tgid, guest_fd);
+            if (sfd >= 0) {
+                sf_present_buffer(sfd, w, h, stride, format,
+                                  "blast-scan");
+                close(sfd);
+            }
+        }
+        if (listener)
+            sf_send_release(nfd, listener, gb_id, frame_number);
+        return;
+    }
+    fprintf(g_log, "  sf: bufferData-scan no GB01 in parcel\n");
+    fprintf(stderr, "sf: bufferData-scan no GB01\n");
 }
 
 static void sf_set_transaction_state(int nfd, struct parcel_rd *r,
@@ -4376,6 +4456,7 @@ static void sf_set_transaction_state(int nfd, struct parcel_rd *r,
             fprintf(stderr, "%s\n", line);
         }
     }
+    uint32_t seq_before = g_frame_seq;
     rd_parcelable_skip(r); /* FrameTimelineInfo */
     uint32_t layers = (uint32_t)parcel_rd_i32(r);
     fprintf(g_log, "  sf: setTransactionState layers=%u from %d\n",
@@ -4399,6 +4480,7 @@ static void sf_set_transaction_state(int nfd, struct parcel_rd *r,
     /* tail (applyToken, InputWindowCommands, desiredPresentTime,
      * listenerCallbacks, uncacheBuffers, transactionId, merged)
      * not needed for present/release; skipped. */
+    if (g_frame_seq == seq_before) sf_scan_gb01(nfd, r, from);
     sf_send_transaction_completed(nfd);
 }
 

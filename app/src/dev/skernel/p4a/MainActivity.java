@@ -260,7 +260,7 @@ public class MainActivity extends Activity {
                         + "|sku |check exit|rootfs-version|hwservicemanager"
                         + "|transport|waited|could not|missing|killed"
                         + "|hw: |context manager|killed by signal|death-req|BR_DEAD|BR_FAILED|proc-died"
-                        + "|BootAnimation|bootanim|qmg|QMG|P6-|props |setprop|sf: (virt|layerState|bufferData|setTransactionState|frame #|getDynamicDisplayInfo|createSurface|setPowerMode|release|transactionCompleted)|binder: (checkService|getService|registry)|spin",
+                        + "|BootAnimation|bootanim|qmg|QMG|P6-|props |setprop|sf: (virt|txnDump|layerState|bufferData|setTransactionState|frame #|getDynamicDisplayInfo|createSurface|setPowerMode|release|transactionCompleted)|binder: (checkService|getService|registry)|spin",
                 java.util.regex.Pattern.CASE_INSENSITIVE);
         // fix4 photo: DIAG tail was startup openat(mapper@*.so)
         // spam; decisive lines (guestlog/passthrough/hal-open)
@@ -320,16 +320,35 @@ public class MainActivity extends Activity {
                 java.util.regex.Pattern.CASE_INSENSITIVE);
         java.util.ArrayList<Integer> keep = new java.util.ArrayList<Integer>();
         int t1 = 0, g1 = 0;
-        for (int i = hits.size() - 1; i >= 0 && g1 < 14; i--) {
-            if (guestPat.matcher(hits.get(i)).find()) { keep.add(i); g1++; }
+        // P6 fix6: txnDump was in tier1 but NOT in the first pat
+        // filter, so it never reached hits (fix5 photo identical
+        // to fix4, no dump). Reserve explicit quotas so the
+        // rootfs version and the last txnDump lines always
+        // survive into the final DIAG block.
+        java.util.regex.Pattern dumpPat = java.util.regex.Pattern.compile(
+                "sf: txnDump", java.util.regex.Pattern.CASE_INSENSITIVE);
+        int d1 = 0;
+        for (int i = hits.size() - 1; i >= 0 && d1 < 8; i--) {
+            if (dumpPat.matcher(hits.get(i)).find()) { keep.add(i); d1++; }
         }
-        for (int i = hits.size() - 1; i >= 0 && t1 < 26; i--) {
+        for (int i = hits.size() - 1; i >= 0; i--) {
+            if (hits.get(i).contains("rootfs-version")) {
+                if (!keep.contains(i)) keep.add(i);
+                break;
+            }
+        }
+        for (int i = hits.size() - 1; i >= 0 && g1 < 10; i--) {
+            if (!keep.contains(i) && guestPat.matcher(hits.get(i)).find()) {
+                keep.add(i); g1++;
+            }
+        }
+        for (int i = hits.size() - 1; i >= 0 && t1 < 20; i--) {
             if (!keep.contains(i) && tier1.matcher(hits.get(i)).find()) {
                 keep.add(i); t1++;
             }
         }
         int t2 = 0;
-        for (int i = hits.size() - 1; i >= 0 && t2 < 10; i--) {
+        for (int i = hits.size() - 1; i >= 0 && t2 < 6; i--) {
             if (!keep.contains(i)) { keep.add(i); t2++; }
         }
         java.util.Collections.sort(keep);

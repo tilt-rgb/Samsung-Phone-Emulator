@@ -254,3 +254,31 @@ is visible in one photo. Rootfs `p6-bootanim-fix5-layer-state-real`.
 VM: SF-SYNTH PASS with corrected real-shape parcel (layerId=7
 what=0x200000 bufferData=1, frame presented, release+completed),
 FRAME-TEST PASS 90, BINDER_TEST PASSED. Not yet on device.
+
+## Fix6 (DIAG dump filter + GB01 scan fallback)
+
+Device fix5 photo was byte-identical to fix4 (handle=null
+layerId=4/0 what=0 bufferData=0) and no txnDump. APK was NOT
+stale: fix5 libskernel.so contains txnDump (fix4: 0), rootfs
+version inside the APK was fix5, and the app deletes/re-extracts
+rootfs every run. Proven cause of the missing dump:
+`printDiagSummary` first filters lines through `pat`, whose sf:
+alternatives did not include `txnDump` (tier1 did), so dump
+lines never entered `hits`. Rootfs-version was also crowded out
+of the tier1 quota.
+
+Fix6:
+- MainActivity: `txnDump` added to the first filter; reserved
+  DIAG quotas for last 8 txnDump lines + rootfs-version line,
+  so both are guaranteed in the final DIAG block.
+- Supervisor: layerState log now carries start offset and raw
+  surface object type/handle.
+- Supervisor GB01 scan fallback: if a setTransactionState
+  presents nothing, locate the GraphicBuffer by GB01 magic in
+  the parcel, parse the BufferData tail (fence/frameNumber/
+  releaseListener) from there, present and send BLAST release.
+  Layout-stable regardless of layer_state desync.
+- Rootfs `p6-bootanim-fix6-diag-gb01scan`.
+VM: SF-SYNTH PASS incl. new scan-fallback case (layers=0 +
+GB01 tail -> frame #2 presented, release received),
+FRAME-TEST PASS 90, BINDER_TEST PASSED. Not yet on device.
