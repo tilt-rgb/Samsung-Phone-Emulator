@@ -6479,6 +6479,51 @@ static int handle_identity(int nfd, struct seccomp_notif *req,
     case __NR_capset:
         respond(nfd, req, 0, 0, 0);
         return 1;
+    case __NR_unshare:
+        /* fix51: zygote nativeInitNativeState unshare(CLONE_NEWNS)
+         * then mount MS_SLAVE; app domain cannot create namespaces
+         * (EPERM) and FatalErrors. Guest mount namespace is already
+         * virtual (supervisor path translation), so fake success. */
+        fprintf(stderr, "skernel: fake unshare(flags=0x%llx) pid=%d fix51\n",
+                (unsigned long long)req->data.args[0], req->pid);
+        fprintf(g_log, "skernel: fake unshare(flags=0x%llx) pid=%d\n",
+                (unsigned long long)req->data.args[0], req->pid);
+        fflush(g_log);
+        respond(nfd, req, 0, 0, 0);
+        return 1;
+    case __NR_mount: {
+        char src[256] = "?", tgt[256] = "?", fst[64] = "?";
+        if (req->data.args[0])
+            child_read_str(req->pid, req->data.args[0], src, sizeof(src));
+        if (req->data.args[1])
+            child_read_str(req->pid, req->data.args[1], tgt, sizeof(tgt));
+        if (req->data.args[2])
+            child_read_str(req->pid, req->data.args[2], fst, sizeof(fst));
+        fprintf(stderr,
+                "skernel: fake mount(src=%s tgt=%s fstype=%s flags=0x%llx) pid=%d fix51\n",
+                src, tgt, fst,
+                (unsigned long long)req->data.args[3], req->pid);
+        fprintf(g_log,
+                "skernel: fake mount(src=%s tgt=%s fstype=%s flags=0x%llx) pid=%d\n",
+                src, tgt, fst,
+                (unsigned long long)req->data.args[3], req->pid);
+        fflush(g_log);
+        respond(nfd, req, 0, 0, 0);
+        return 1;
+    }
+    case __NR_umount2:
+    case __NR_setns:
+    case __NR_chroot:
+        /* Same virtual-namespace lie as unshare/mount above. */
+        fprintf(stderr, "skernel: fake %s pid=%d fix51\n",
+                nr == __NR_umount2 ? "umount2" :
+                nr == __NR_setns ? "setns" : "chroot", req->pid);
+        fprintf(g_log, "skernel: fake %s pid=%d\n",
+                nr == __NR_umount2 ? "umount2" :
+                nr == __NR_setns ? "setns" : "chroot", req->pid);
+        fflush(g_log);
+        respond(nfd, req, 0, 0, 0);
+        return 1;
     default:
         return 0;
     }

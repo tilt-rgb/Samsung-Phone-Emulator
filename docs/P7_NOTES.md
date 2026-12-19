@@ -727,3 +727,21 @@ abort reason cannot be snipped; (2) guest hyphen-data
 (106 files, 2.1MB) added -- hypothesis, not proven cause.
 Marker `p7-fix50-hyphen`, handler fix50. Rootfs contents
 only, no guest files in repo.
+
+## P7 fix51 fake unshare/mount at nativeInitNativeState
+Fix50 log: preload COMPLETE (end preload, ZygotePreload
+715ms, ZygoteInit 1040ms), then Unable to fetch Zygote/USAP
+socket fd, JNI FatalError Failed to unshare() at
+Zygote.nativeInitNativeState (ZygoteInit.main:1063).
+nativeInitNativeState unshares the mount namespace and
+remounts / MS_SLAVE|MS_REC; untrusted_app cannot create
+namespaces. Guest namespace is already virtual via supervisor
+path translation, so fix51 supervisor fakes unshare/mount/
+umount2/setns/chroot success with named log lines
+(sk... fake unshare(flags=...) / fake mount(src tgt fstype
+flags)). p7-test P7-KEY grep widened with unshare/socket/
+system_server/runSelectLoop. Next expected walls: zygote
+socket fd (ANDROID_SOCKET_zygote not provided by init),
+startSystemServer fork, runSelectLoop. Marker
+`p7-fix51-unshare`, handler fix51. Own source only, no guest
+files in repo.
