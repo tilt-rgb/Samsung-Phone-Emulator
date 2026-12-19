@@ -3940,10 +3940,12 @@ static void rd_flattenable_skip(struct parcel_rd *r) {
     rd_skip(r, ((size_t)len + 3) & ~(size_t)3);
     if (fds > 0) rd_skip(r, (size_t)fds * 24);
 }
-/* Parcel::writeParcelable: i32 non-null marker (1), then i32 size
- * covering the size word itself + payload. P6 fix4: the old skip
- * read the marker as the size, so FrameTimelineInfo/WindowInfo/
- * metadata/BufferData all desynced the layer_state parse. */
+/* AIDL-generated Parcelable only (e.g. TrustedPresentation-
+ * Thresholds): writeParcelable marker, then i32 size covering
+ * the size word itself + payload. Legacy android::Parcelable
+ * (LayerMetadata, BufferData, CallbackId, TrustedPresentation-
+ * Listener) is marker + payload with NO size word; using this
+ * skip for those desyncs layer_state (P6 fix7/fix8). */
 static void rd_parcelable_skip(struct parcel_rd *r) {
     int32_t marker = parcel_rd_i32(r);
     if (!marker) return;
@@ -3952,6 +3954,24 @@ static void rd_parcelable_skip(struct parcel_rd *r) {
     if (size >= 4) {
         r->pos = start + (size_t)size;
         if (r->pos > r->size) r->pos = r->size;
+    }
+}
+/* gui::LayerMetadata legacy Parcelable: marker, i32 count, then
+ * per entry u32 key + writeByteVector (i32 len + padded bytes).
+ * BLAST sets key 7 to an int64, so the device parcel carries
+ * 4+4+4+4+8=24B here. P6 fix8: rd_parcelable_skip read count=1
+ * as a size and consumed only 8B, underconsuming by 16B; the
+ * listeners vector was then read 16B early, its CallbackIds
+ * were never captured, and onTransactionCompleted was never
+ * sent -- BLAST stalled after the third presented frame. */
+static void rd_layer_metadata_skip(struct parcel_rd *r) {
+    int32_t marker = parcel_rd_i32(r);
+    if (!marker) return;
+    int32_t count = parcel_rd_i32(r);
+    for (int32_t i = 0; i < count && i < 1024; i++) {
+        (void)parcel_rd_i32(r); /* key */
+        int32_t len = parcel_rd_i32(r);
+        if (len > 0) rd_skip(r, ((size_t)len + 3) & ~(size_t)3);
     }
 }
 
@@ -3999,14 +4019,18 @@ static void rd_windowinfo_skip(struct parcel_rd *r, pid_t from) {
     (void)rd_binder(r, from);
     (void)rd_binder(r, from);
 }
-/* Last transaction-completed callback seen in a layer_state.
- * BLAST registers one per apply(); echoing it in code 1 keeps its
- * pending-transaction bookkeeping moving. Release itself is the
- * separate code 2 path below. */
+/* Transaction-completed callbacks seen in a layer_state.
+ * BLAST registers two CallbackIds per apply() (committed +
+ * completed); echoing all of them in code 1 keeps its pending-
+ * transaction bookkeeping moving. Release itself is the
+ * separate code 2 path below. P6 fix8: the old code kept only
+ * the last id, and (because the metadata skip desynced the
+ * parse) in practice captured none on device. */
+#define SF_MAX_CALLBACKS 8
 static struct bnode *g_sf_cb_listener;
-static int64_t g_sf_cb_id;
-static int32_t g_sf_cb_type;
-static int g_sf_cb_valid;
+static int64_t g_sf_cb_ids[SF_MAX_CALLBACKS];
+static int32_t g_sf_cb_types[SF_MAX_CALLBACKS];
+static int g_sf_cb_count;
 
 static void rd_callback_vector_skip(struct parcel_rd *r, pid_t from) {
     /* listeners: writeVectorSize count x { strongBinder;
@@ -4024,11 +4048,11 @@ static void rd_callback_vector_skip(struct parcel_rd *r, pid_t from) {
             (void)parcel_rd_i32(r); /* parcelable marker */
             int64_t id = parcel_rd_i64(r);
             int32_t type = parcel_rd_i32(r);
-            if (listener) {
+            if (listener && g_sf_cb_count < SF_MAX_CALLBACKS) {
                 g_sf_cb_listener = listener;
-                g_sf_cb_id = id;
-                g_sf_cb_type = type;
-                g_sf_cb_valid = 1;
+                g_sf_cb_ids[g_sf_cb_count] = id;
+                g_sf_cb_types[g_sf_cb_count] = type;
+                g_sf_cb_count++;
             }
         }
     }
@@ -4131,11 +4155,14 @@ static void sf_send_release(int nfd, struct bnode *listener,
  * Not needed for buffer release (code 2), but BLAST expects the
  * completed callback for its pending-transaction accounting. */
 static void sf_send_transaction_completed(int nfd) {
-    if (!g_sf_cb_valid) return;
+    if (!g_sf_cb_count) return;
     struct bnode *listener = g_sf_cb_listener;
-    int64_t id = g_sf_cb_id;
-    int32_t type = g_sf_cb_type;
-    g_sf_cb_valid = 0;
+    int64_t ids[SF_MAX_CALLBACKS];
+    int32_t types[SF_MAX_CALLBACKS];
+    int count = g_sf_cb_count;
+    memcpy(ids, g_sf_cb_ids, sizeof(ids));
+    memcpy(types, g_sf_cb_types, sizeof(types));
+    g_sf_cb_count = 0;
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     int64_t latch = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
@@ -4148,19 +4175,23 @@ static void sf_send_transaction_completed(int nfd) {
     parcel_wr_i32(&w, 1); /* ListenerStats marker */
     parcel_wr_i32(&w, 1); /* transactionStatsCount */
     parcel_wr_i32(&w, 1); /* TransactionStats marker */
-    parcel_wr_i32(&w, 1); /* callbackIdCount */
-    parcel_wr_i32(&w, 1); /* CallbackId marker */
-    parcel_wr_i64(&w, id);
-    parcel_wr_i32(&w, type);
+    parcel_wr_i32(&w, count); /* callbackIdCount */
+    for (int i = 0; i < count; i++) {
+        parcel_wr_i32(&w, 1); /* CallbackId marker */
+        parcel_wr_i64(&w, ids[i]);
+        parcel_wr_i32(&w, types[i]);
+    }
     parcel_wr_i64(&w, latch);
     parcel_wr_i32(&w, 0); /* hasPresentFence */
     parcel_wr_i32(&w, 0); /* surfaceStatsCount */
-    fprintf(g_log, "  sf: transactionCompleted callbackId=%lld "
-            "type=%d -> listener owner %d\n",
-            (long long)id, type, listener ? listener->owner : -1);
-    fprintf(stderr, "sf: transactionCompleted callbackId=%lld "
-            "type=%d -> listener owner %d\n",
-            (long long)id, type, listener ? listener->owner : -1);
+    fprintf(g_log, "  sf: transactionCompleted callbacks=%d "
+            "firstId=%lld firstType=%d -> listener owner %d\n",
+            count, (long long)ids[0], types[0],
+            listener ? listener->owner : -1);
+    fprintf(stderr, "sf: transactionCompleted callbacks=%d "
+            "firstId=%lld firstType=%d -> listener owner %d\n",
+            count, (long long)ids[0], types[0],
+            listener ? listener->owner : -1);
     sf_send_listener_txn(nfd, listener, 1, &w);
 }
 
@@ -4327,14 +4358,18 @@ static void sf_parse_layer_state(int nfd, struct parcel_rd *r,
     }
     rd_skip(r, 64); /* colorTransform mat4 */
     rd_skip(r, 4 + 4); /* cornerRadius, backgroundBlurRadius */
-    rd_parcelable_skip(r); /* metadata */
+    rd_layer_metadata_skip(r); /* metadata: legacy, no size */
     rd_skip(r, 16 + 4 + 4); /* bgColor, bgDataspace, agnostic */
     rd_callback_vector_skip(r, from->tgid); /* listeners */
     (void)rd_binder(r, from->tgid); /* extra binder after listeners */
     rd_skip(r, 4 + 4 + 4); /* shadow, priority, frameRate */
-    rd_skip(r, 4 * 4); /* compat/change/default/category bytes */
-    rd_skip(r, 4 + 4); /* smoothSwitchOnly, selectionStrategy */
-    rd_skip(r, 4 + 4 + 4); /* fixedHint, autoRefresh, dimming */
+    /* Frame-rate tail, guest layer_state_t::write order:
+     * writeByte x3, writeUint32, writeBool, writeBool = 24B.
+     * P6 fix8: the old 16+8+12=36B skip overconsumed by 12B,
+     * so blurRegions/stretch/crops/hasBufferData were all read
+     * shifted and BufferData was never seen (device pos=628
+     * instead of 696, GB01 only found by the scan fallback). */
+    rd_skip(r, 24); /* byte,byte,byte,uint32,bool,bool */
     int32_t blur = parcel_rd_i32(r);
     if (blur > 0 && blur < 1024) rd_skip(r, (size_t)blur * 64); /* u32+5f+4i32+6f */
     rd_skip(r, 40); /* stretchEffect: writeInplace(40), no header */
@@ -4356,8 +4391,15 @@ static void sf_parse_layer_state(int nfd, struct parcel_rd *r,
             (unsigned long long)what, has_buffer_data,
             r->pos, r->size);
     if (has_buffer_data) sf_parse_buffer_data(nfd, r, from);
-    rd_parcelable_skip(r); /* trustedPresentationThresholds */
-    rd_parcelable_skip(r); /* trustedPresentationListener */
+    rd_parcelable_skip(r); /* trustedPresentationThresholds:
+                            * AIDL parcelable, marker+size16 */
+    /* TrustedPresentationListener legacy Parcelable: marker,
+     * strongBinder, i32 id -- no size word (guest
+     * TrustedPresentationListener::writeToParcel). */
+    if (parcel_rd_i32(r)) {
+        (void)rd_binder(r, from->tgid);
+        (void)parcel_rd_i32(r);
+    }
     rd_skip(r, 4 + 4 + 4); /* hdr ratios, cachingHint */
 }
 
@@ -4472,6 +4514,8 @@ static void sf_set_transaction_state(int nfd, struct parcel_rd *r,
         }
     }
     uint32_t seq_before = g_frame_seq;
+    g_sf_cb_count = 0;
+    g_sf_cb_listener = NULL;
     /* FrameTimelineInfo::writeToParcel is called directly and
      * writes its own size word first (total incl. size word,
      * 28B: size, vsyncId i64, inputEventId i32, i64, bool).

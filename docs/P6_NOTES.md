@@ -325,3 +325,30 @@ pos=100, layerState start=104 layerId=7 what=0x200000
 bufferData=1, release bufferId/frame exact, completed
 callbackId=123 type=2, scan fallback frame #2),
 FRAME-TEST PASS 90, BINDER_TEST PASSED. Not yet on device.
+
+Device fix7 video: logo still static at frame #3, layerState
+start=104 layerId=7 what!=0 but bufferData=0 pos=628, frame
+presented only via GB01 scan, release sent, no further
+transactions, bootanimation alive 12s.
+
+Root cause: LayerMetadata is a legacy Parcelable
+(marker + count + key + byteVector; BLAST entry key 7 with an
+int64 = 24B). Parser treated count=1 as a size and consumed
+only 8B, staying 16B behind, so it read the listener list at
+the wrong offset and never captured the CallbackIds; the
+frame-rate tail was also read as 36B instead of the real 24B
+(byte,byte,byte,uint32,bool,bool). No onTransactionCompleted
+was ever sent, so BLAST stalled after frame #3. BLAST
+registers two CallbackIds per transaction.
+
+Fix8: legacy LayerMetadata parser, frame-rate tail 24B,
+capture up to 8 CallbackIds and echo all of them in
+onTransactionCompleted, clear captured callbacks per
+setTransactionState, TrustedPresentationListener legacy shape
+(marker + binder + int32). Normal BufferData path presents +
+release again. Rootfs `p6-bootanim-fix8-layer-metadata-callbacks`.
+VM: SF-SYNTH PASS (start=104, listener@480, GB01@716,
+bufferData=1 pos=696, blast present, release exact,
+transactionCompleted callbacks=2 ids 123/1 + 124/2),
+scan fallback PASS, FRAME-TEST PASS 90, BINDER_TEST PASSED.
+Not yet on device.
