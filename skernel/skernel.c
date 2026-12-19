@@ -712,6 +712,47 @@ static void close_cloexec_fds(void) {
     }
 }
 
+/* fix61: app_process must not inherit shell fds. Guest mksh keeps
+ * its script on fd10 and redirections >=10 are reserved in mksh
+ * (exec 10<&- is a fatal special-builtin error, exit127 -- proven
+ * in guest sh under qemu, fix60 regression), so p7-test cannot
+ * close it. Close every fd >2 except init sockets 190/191 when
+ * exec'ing app_process64; zygote fd allowlist then sees only
+ * stdio + init sockets (+ whatever app_process opens itself). */
+static void close_inherited_fds(void) {
+    long dfd = RS(__NR_openat, MAGIC_DIRFD, (long)"/proc/self/fd",
+                  O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        char buf[8192];
+        for (;;) {
+            long n = RS(__NR_getdents64, dfd, (long)buf, sizeof(buf));
+            if (n <= 0) break;
+            long off = 0;
+            while (off < n) {
+                unsigned short reclen;
+                memcpy(&reclen, buf + off + 16, 2);
+                const char *name = buf + off + 19;
+                if (name[0] >= '0' && name[0] <= '9') {
+                    int fd = 0;
+                    for (const char *s = name; *s >= '0' && *s <= '9'; s++)
+                        fd = fd * 10 + (*s - '0');
+                    if (fd != dfd && fd > 2 && fd != 190 && fd != 191)
+                        RS(__NR_close, fd);
+                }
+                off += reclen;
+            }
+        }
+        RS(__NR_close, dfd);
+        return;
+    }
+    for (int fd = 3; fd < 1024; fd++)
+        if (fd != 190 && fd != 191) RS(__NR_close, fd);
+}
+static int ends_with(const char *s, const char *suffix) {
+    size_t ls = xstrlen(s), lf = xstrlen(suffix);
+    return ls >= lf && memcmp(s + ls - lf, suffix, lf) == 0;
+}
+
 /* Reset caught signals to SIG_DFL (execve semantics), keeping our
  * SIGSYS handler and ignored signals. Raw rt_sigaction with kernel
  * struct layout {handler, flags, restorer, mask[1]}. */
@@ -839,6 +880,7 @@ static int guest_exec(const char *guest_abs, char **argv, char **envp,
      * fully supported yet. */
     record_prev_images(&prog, prog.interp[0] ? &interp : &prog);
     close_cloexec_fds();
+    if (ends_with(guest_abs, "/app_process64")) close_inherited_fds();
     reset_signals();
     if (g_shared && g_shared->magic == SHARED_MAGIC) {
         xstrcpy(g_shared->exe, guest_abs, sizeof(g_shared->exe));

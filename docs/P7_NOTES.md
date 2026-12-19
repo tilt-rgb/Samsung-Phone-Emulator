@@ -907,3 +907,18 @@ supervisor readlink /proc/self/fd fallback for record-less fds
 translates the host rootfs prefix back to the guest path and
 answers /dev/null for other host paths (defense in depth).
 Marker `p7-fix60-fdclose`, handler fix60. Own source only.
+
+## P7 fix61 exec fd close in supervisor (mksh fd>=10 reserved)
+Fix60 log REGRESSION: all P7 attempts exit127 bytes=0 instantly.
+Proven in guest mksh under qemu (VM): redirections on fds >=10
+are reserved by mksh; eval "exec 10<&-" prints "10: inaccessible
+or not found" and, exec being a special builtin, kills the
+subshell with 127 before timeout ever runs. Closing 3-63 in
+p7-test therefore cannot work. Fix61: p7-test run_try back to
+plain timeout invocation; supervisor guest_exec closes every
+fd >2 except init sockets 190/191 when exec'ing app_process64
+(close_inherited_fds in the SIGSYS exec handler, after
+close_cloexec_fds), so the sh script fd10 never reaches zygote
+and its forkSystemServer fd allowlist scan. New run_try shape
+verified rc=0 in guest mksh under qemu (VM only, not device).
+Marker `p7-fix61-execfd`, handler fix61. Own source only.
