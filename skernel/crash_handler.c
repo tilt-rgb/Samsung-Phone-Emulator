@@ -44,15 +44,27 @@ void *memset(void *d,int c,unsigned long n){
     unsigned char *p=d;while(n--)*p++=(unsigned char)c;return d;}
 unsigned long strlen(const char *s){return slen(s);}
 
+/* Kernel aarch64 ucontext (asm/ucontext.h + asm/sigcontext.h):
+ * uc_flags@0 uc_link@8 uc_stack@16(24B) uc_sigmask@40(128B),
+ * then uc_mcontext is 16B-aligned (sigcontext.__reserved[4096]
+ * is __aligned__(16)), so mcontext starts at 176, NOT 168.
+ * fix34 omitted the alignment pad and read every field 8B
+ * early: printed pc was real sp, printed sp was real x30.
+ * Verified: glibc aarch64 offsetof(uc_mcontext)=176,
+ * regs=184 sp=432 pc=440; fix33 (glibc ucontext.h) pc was
+ * correct, fix34 manual struct shifted by one qword. */
 struct uctx {
     unsigned long uc_flags; void *uc_link;
     char uc_stack[24]; char uc_sigmask[128];
-    /* mcontext: fault_address, regs[31], sp, pc, pstate */
+    char _align_pad[8];
+    /* mcontext@176: fault_address, regs[31], sp, pc, pstate */
     unsigned long fault_address;
     unsigned long regs[31];
     unsigned long sp, pc, pstate;
 };
-struct siginfo_ { int si_signo, si_errno, si_code; char _pad[116];
+/* kernel siginfo: signo@0 errno@4 code@8, _sifields@16,
+ * _sigfault.si_addr@16 (fix34 read @128, past the struct) */
+struct siginfo_ { int si_signo, si_errno, si_code; int _pad;
                   void *si_addr; };
 
 static unsigned long parse_hex(const char *s, unsigned n){
@@ -65,32 +77,45 @@ static unsigned long parse_hex(const char *s, unsigned n){
         v=(v<<4)|d;}
     return v;
 }
-/* print maps lines whose [start,end) covers pc or lr */
+/* print maps lines whose [start,end) covers pc or lr.
+ * Streamed line by line: guest maps is far over 64K and the
+ * interesting high mappings sit past any fixed buffer (fix34
+ * printed no map lines at all). */
 static void dump_maps(unsigned long pc, unsigned long lr){
     long fd=sys4(56,-100,(long)"/proc/self/maps",0,0);
-    if(fd<0){put("SKERNEL-CRASH maps-open-fail\n");return;}
-    static char buf[65536]; long total=0, r;
-    while(total<(long)sizeof(buf)-1 &&
-          (r=sys3(63,fd,(long)buf+total,sizeof(buf)-1-total))>0)
+    if(fd<0){kv("SKERNEL-CRASH maps-open-fail errno=",
+                (unsigned long)-fd);return;}
+    static char chunk[4096], line[1024];
+    long total=0, matched=0; unsigned llen=0; long r;
+    while((r=sys3(63,fd,(long)chunk,sizeof(chunk)))>0){
         total+=r;
-    sys3(57,fd,0,0);
-    buf[total]=0;
-    long i=0;
-    while(i<total){
-        long j=i; while(j<total&&buf[j]!='\n')j++;
-        /* line: start-end perms offset dev inode path */
-        unsigned n1=0; while(i+n1<j&&buf[i+n1]!='-')n1++;
-        unsigned long start=parse_hex(buf+i,n1);
-        unsigned n2=0; while(i+n1+1+n2<j&&buf[i+n1+1+n2]!=' ')n2++;
-        unsigned long end=parse_hex(buf+i+n1+1,n2);
-        if((pc>=start&&pc<end)||(lr>=start&&lr<end)){
-            put("SKERNEL-CRASH map ");
-            sys3(64,2,(long)buf+i,j-i); put("\n");
-            if(pc>=start&&pc<end) kv("SKERNEL-CRASH pc-off=",pc-start);
-            if(lr>=start&&lr<end) kv("SKERNEL-CRASH lr-off=",lr-start);
+        for(long k=0;k<r;k++){
+            char c=chunk[k];
+            if(c!='\n'){
+                if(llen<sizeof(line)-1)line[llen++]=c;
+                continue;
+            }
+            line[llen]=0;
+            unsigned n1=0; while(n1<llen&&line[n1]!='-')n1++;
+            unsigned long start=parse_hex(line,n1);
+            unsigned n2=0;
+            while(n1+1+n2<llen&&line[n1+1+n2]!=' ')n2++;
+            unsigned long end=parse_hex(line+n1+1,n2);
+            if((pc>=start&&pc<end)||(lr>=start&&lr<end)){
+                matched++;
+                put("SKERNEL-CRASH map ");
+                sys3(64,2,(long)line,llen); put("\n");
+                if(pc>=start&&pc<end)
+                    kv("SKERNEL-CRASH pc-off=",pc-start);
+                if(lr>=start&&lr<end)
+                    kv("SKERNEL-CRASH lr-off=",lr-start);
+            }
+            llen=0;
         }
-        i=j+1;
     }
+    sys3(57,fd,0,0);
+    kv("SKERNEL-CRASH maps-bytes=",(unsigned long)total);
+    kv("SKERNEL-CRASH maps-matched=",(unsigned long)matched);
 }
 static void handler(int sig, struct siginfo_ *si, void *uc_){
     struct uctx *uc=uc_;
@@ -133,7 +158,7 @@ int sigaction(int sig,const void *act_,void *old_){
     struct bionic_sigaction *old=old_;
     if(sig==34){
         if(old)memset(old,0,sizeof(*old));
-        put("SKERNEL-CRASH sigaction(34) faked fix34\n");
+        put("SKERNEL-CRASH sigaction(34) faked fix35\n");
         return 0;
     }
     kv("SKERNEL-CRASH sigaction sig=",(unsigned long)sig);
@@ -158,5 +183,5 @@ __attribute__((constructor)) static void init(void){
     sigaction(SIGSEGV,&sa,0);
     sigaction(SIGBUS,&sa,0);
     sigaction(SIGABRT,&sa,0);
-    put("SKERNEL-CRASH handler installed fix34\n");
+    put("SKERNEL-CRASH handler installed fix35\n");
 }

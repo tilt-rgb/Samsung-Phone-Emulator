@@ -437,3 +437,15 @@ Fix34 crash handler nostdlib raw syscalls: dumps x0-x30,
 insns pc-16..pc+12, stack qwords, /proc/self/maps lines
 covering pc/lr with pc-off/lr-off; logs every sigaction
 (sig/flags/handler). Marker `p7-fix34-crashdump`.
+
+## P7 fix35 ucontext alignment
+Fix34 log: crash dump shifted one qword (printed pc=real sp,
+printed sp=real x30, stack qwords were code, no map lines).
+Cause proven: kernel sigcontext.__reserved[4096] is
+__aligned__(16), so uc_mcontext starts at offset 176, not
+168 (8+8+24+128); manual struct omitted alignment pad.
+glibc aarch64 offsetof: mcontext=176 regs=184 sp=432 pc=440.
+Also si_addr is at siginfo offset 16, not 128. Maps dump now
+streams line-by-line (64K buffer truncated before high
+mappings) and reports maps-bytes/matched. Marker
+`p7-fix35-uctx`.
