@@ -345,3 +345,8 @@ SemAffinityControl register. Duplicate classes from
 services.jar / framework-connectivity-t.jar are suspects.
 Fix20 drops both from BOOTCLASSPATH. Marker
 `p7-fix20-no-services`.
+
+## P7 fix21 services back, connectivity-t out
+Fix20 (apex only) NCDFE returned: missing class is in
+services.jar too. Fix21 = fix19 minus connectivity-t.
+Marker `p7-fix21-services-apex`.
