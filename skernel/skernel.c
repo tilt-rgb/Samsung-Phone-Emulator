@@ -6347,6 +6347,38 @@ static void handle_path_op(int nfd, struct seccomp_notif *req,
                 int sfd = pidfd_getfd_from(t->tgid, fdnum);
                 if (sfd >= 0) { close(sfd); fp = NULL; }
             }
+            if (!fp || !fp[0]) {
+                /* fix60: inherited fd with no record (sh script
+                 * fd10 in app_process): real readlink leaks the
+                 * host rootfs path, which the zygote allowlist
+                 * rejects. Translate host rootfs prefix back to
+                 * the guest path; other host paths answer
+                 * /dev/null. p7-test also closes inherited fds,
+                 * this is defense in depth. */
+                char lp[64], tgt[PATH_MAX];
+                static char guest_tgt[PATH_MAX];
+                snprintf(lp, sizeof(lp), "/proc/%d/fd/%d",
+                         t->tgid, fdnum);
+                ssize_t m = readlink(lp, tgt, sizeof(tgt) - 1);
+                if (m > 0) {
+                    tgt[m] = 0;
+                    size_t rl = strlen(g_rootfs);
+                    if (rl && !strncmp(tgt, g_rootfs, rl) &&
+                        tgt[rl] == '/')
+                        snprintf(guest_tgt, sizeof(guest_tgt),
+                                 "%s", tgt + rl);
+                    else if (tgt[0] == '/' &&
+                             strncmp(tgt, "/dev/", 5) &&
+                             strncmp(tgt, "/proc/", 6) &&
+                             strncmp(tgt, "/sys/", 5))
+                        snprintf(guest_tgt, sizeof(guest_tgt),
+                                 "/dev/null");
+                    else
+                        snprintf(guest_tgt, sizeof(guest_tgt),
+                                 "%s", tgt);
+                    fp = guest_tgt;
+                }
+            }
             if (fp && fp[0]) {
                 size_t cap = req->data.args[3];
                 size_t n = strlen(fp);
@@ -7548,7 +7580,7 @@ static int supervise(int nfd, pid_t initial) {
                         st.st_uid = 0; st.st_gid = 0;
                         st.st_size = 0; st.st_nlink = 1;
                     }
-                    fprintf(stderr, "skernel: fstat fix59 pid=%d "
+                    fprintf(stderr, "skernel: fstat fix60 pid=%d "
                             "fd=%d record=%s real=failed mode=%o "
                             "faked\n", req.pid,
                             (int)req.data.args[0], fp,

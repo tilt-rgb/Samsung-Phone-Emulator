@@ -893,3 +893,17 @@ open reusing the number overwrites the record, tombstone
 readlink only answers while real fd is gone (passthrough reuse
 falls through). close_range tombstones range likewise.
 Marker `p7-fix59-tombstone`, handler fix59. Own source only.
+
+## P7 fix60 inherited fd close + readlink guest path
+Fix59 log: fd4 tombstone faked (fstat record=/dev/null), then
+forkSystemServer died "Not allowlisted (10):
+/data/data/dev.skernel.p4a/files/rootfs/system/bin/p7-test".
+fd10 is the guest sh script fd inherited through timeout/env
+into app_process (no fd record in that tracee, so readlink
+/proc/self/fd fell through to the real host path). Fix60:
+p7-test run_try closes inherited fds 3-63 in a subshell before
+exec (init sockets 190/191 kept, parent sh keeps script fd);
+supervisor readlink /proc/self/fd fallback for record-less fds
+translates the host rootfs prefix back to the guest path and
+answers /dev/null for other host paths (defense in depth).
+Marker `p7-fix60-fdclose`, handler fix60. Own source only.
