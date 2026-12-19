@@ -42,6 +42,7 @@ public class MainActivity extends Activity {
     private SurfaceView surface;
     private volatile boolean running = false;
     private volatile int lastFrameSeq = -1;
+    private volatile long frameNotBefore = 0;
     private volatile int lastNotifySpam = 0;
 
     @Override
@@ -206,6 +207,7 @@ public class MainActivity extends Activity {
         // P5a: real guest libgui client + fake gralloc mapper.
         // Pattern is diagonal gradient + white square + magenta
         // border, distinct from frame_test's vertical bars.
+        frameNotBefore = System.currentTimeMillis();
         lastFrameSeq = -1; frameFile.delete();
         int seqBefore5 = lastFrameSeq;
         File log5 = new File(files, "p5a.log");
@@ -229,6 +231,7 @@ public class MainActivity extends Activity {
         printDiagSummary(s5, rc5, log5);
         // P6: real Samsung bootanimation (QMG via BLASTBufferQueue
         // -> supervisor setTransactionState present + release).
+        frameNotBefore = System.currentTimeMillis();
         lastFrameSeq = -1; frameFile.delete();
         int seqBefore6 = lastFrameSeq;
         File log6 = new File(files, "p6a.log");
@@ -397,7 +400,8 @@ public class MainActivity extends Activity {
                 while (true) {
                     try {
                         Thread.sleep(33);
-                        if (!frameFile.exists()) continue;
+                        if (!frameFile.exists()
+                                || frameFile.lastModified() < frameNotBefore) continue;
                         byte[] d = Files.readAllBytes(frameFile.toPath());
                         if (d.length < 20) continue;
                         java.nio.ByteBuffer bb =

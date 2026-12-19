@@ -540,3 +540,26 @@ Re-audit: remaining unresolved only libc string/scudo
 symbols (audit parse artifact, IFUNC type column shift).
 Rootfs contents only, no guest files in repo.
 Marker `p7-fix39-statsd`, handler fix39.
+
+## P7 fix40 preload regression (fix39 shadow replacements)
+Fix39 log: dalvikvm exit134 nativeloader F preloading
+libandroid.so cannot locate _ZN7android7ObbFileD2Ev; app/
+zygote exit1; P6 bootanimation CANNOT LINK ICamera
+asInterface (libmedia), frames=90 was stale P5 seq re-read
+by frame poller after reset. Cause: real libandroid/
+libjnigraphics/libhwui replaced stubs without completing
+their DT_NEEDED symbol closure (ObbFile in real
+libandroidfw, hwui needs pdfium/vulkan/mediandk...), and
+fix39 rootfs libcamera_client was a stub lacking ICamera.
+Audit decision: only 12+1+11 symbols from those three are
+needed by fix37 added libs (android_res_*/tag_socket,
+AndroidBitmap_getInfo, ABitmap/ACanvas/APaint), so revert
+to fix38 stubs augmented with exactly those symbols
+(return-0; tag/res semantics ok early, ABitmap not called
+early) instead of pulling pdfium/stagefright closure.
+Restore real libcamera_client, add missing
+lib-platform-compat-native-api. DT_NEEDED-scope audit
+(public preload + bootanimation closure + 157 fix37 libs,
+weak undefs excluded): iter1 bad=0. MainActivity frame
+poller ignores frame.bin older than stage start (stale
+seq). Marker `p7-fix40-preload`, handler fix40.
