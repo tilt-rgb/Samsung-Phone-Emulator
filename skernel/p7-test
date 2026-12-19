@@ -41,7 +41,7 @@ run_try() {
 }
 run_try dalvikvm 15 /apex/com.android.art/bin/dalvikvm64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$CORE -cp /system/framework/skernel-hello.jar dev.skernel.Hello
 run_try app-crash 20 env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin dev.skernel.Hello
-run_try zygote-crash 25 env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin --zygote
-run_try zygote-ss-crash 30 env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin --zygote --start-system-server
+run_try zygote-crash 25 env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xzygote -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin --zygote --socket-name=zygote
+run_try zygote-ss-crash 30 env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xzygote -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin --zygote --start-system-server --socket-name=zygote
 if [ -f /data/p7-hello.txt ]; then echo "P7 file:"; cat /data/p7-hello.txt; fi
 echo "P7-TIME $(date +%H:%M:%S) P7-TEST DONE"

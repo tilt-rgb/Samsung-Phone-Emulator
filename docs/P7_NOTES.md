@@ -779,3 +779,17 @@ with 190,191, listen ok on both, guest connect to
 /dev/socket/zygote reached the listener, accept+read ok.
 Marker `p7-fix53-zygotesock`, handler fix53. Own source
 only, no guest files in repo.
+
+## P7 fix54 -Xzygote for forkSystemServer
+Fix53 log: plain zygote reached "Accepting command socket
+connections" and stayed alive to the 25s timeout (exit124) --
+zygote server up. zygote-ss reached forkSystemServer, died
+Check failed runtime->IsZygote() "runtime instance not
+started with -Xzygote" in ZygoteHooks.nativePreFork.
+Guest init.zygote64.rc: app_process64 -Xzygote /system/bin
+--zygote --start-system-server --socket-name=zygote.
+Fix54: both zygote tries in p7-test get -Xzygote (vm option,
+before /system/bin) and --socket-name=zygote, matching real
+init; -Xuse-stderr-logger/-Xusejit:false/-Xbootclasspath
+kept (skernel needs). Marker `p7-fix54-xzygote`, handler
+fix54. Own source only, no guest files in repo.
