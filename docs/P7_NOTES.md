@@ -362,3 +362,9 @@ classpath) to confirm SIGSEGV and hunt crash. Marker
 Fix22 SIGSEGV after SemAffinityControl, check:jni silent.
 Fix23 adds -verbose:gc -verbose:class -verbose:jni to final
 app_process. Marker `p7-fix23-verbose`.
+
+## P7 fix24 zygote attempt
+Fix23 verbose silent, SIGSEGV after SemAffinityControl
+(second-last register; then jni_common/PerfLog/ReliableWrite).
+Fix24 also tries --zygote --start-system-server.
+Marker `p7-fix24-zygote`.
