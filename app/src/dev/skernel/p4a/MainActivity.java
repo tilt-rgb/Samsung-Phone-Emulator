@@ -333,7 +333,7 @@ public class MainActivity extends Activity {
                 + "|release|transactionCompleted|unhandled)"
                 + "|guestlog.*BootAnimation|P6-|bootanimation (pid|exit)"
                 + "|hal-open.*(qmg|PowerOn|lcd|sec/led)|skernel-(mapper|allocator)"
-                + "|fatal|killed|signal|spin:|spin report|rootfs-version"
+                + "|fatal|killed|signal|rootfs-version"
                 + "|checkService\\(SurfaceFlinger|getService\\(SurfaceFlinger",
                 java.util.regex.Pattern.CASE_INSENSITIVE);
         // P6 fix3: guestlog BootAnimation lines (the actual
@@ -341,7 +341,7 @@ public class MainActivity extends Activity {
         // virt/reply lines in the shared tier-1 quota. Reserve
         // separate quotas: last 14 guestlog, last 26 other tier1.
         java.util.regex.Pattern guestPat = java.util.regex.Pattern.compile(
-                "guestlog.*(BootAnimation|dalvikvm|AndroidRuntime|nativeloader|nativebridge|app_process|abilist|RuntimeInit)|P7-|P7 |abilist64=",
+                "guestlog.*(BootAnimation|dalvikvm|AndroidRuntime|nativeloader|nativebridge|app_process|abilist|RuntimeInit|JNIHelp|ziparchive)|P7-|P7 |P7-ERR|abilist64=",
                 java.util.regex.Pattern.CASE_INSENSITIVE);
         java.util.ArrayList<Integer> keep = new java.util.ArrayList<Integer>();
         int t1 = 0, g1 = 0;
@@ -362,7 +362,7 @@ public class MainActivity extends Activity {
                 break;
             }
         }
-        for (int i = hits.size() - 1; i >= 0 && g1 < 18; i--) {
+        for (int i = hits.size() - 1; i >= 0 && g1 < 30; i--) {
             if (!keep.contains(i) && guestPat.matcher(hits.get(i)).find()) {
                 keep.add(i); g1++;
             }

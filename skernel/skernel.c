@@ -6605,7 +6605,11 @@ static void logdw_sink_drain(void) {
              strcasestr(msgbuf, "abilist") ||
              strcasestr(msgbuf, "RuntimeInit") ||
              strcasestr(msgbuf, "class not found") ||
-             strcasestr(msgbuf, "Unable to determine ABI")));
+             strcasestr(msgbuf, "Unable to determine ABI") ||
+             strcasestr(tagbuf, "JNIHelp") ||
+             strcasestr(tagbuf, "ziparchive") ||
+             strcasestr(msgbuf, "LoadNativeLibrary") ||
+             strcasestr(msgbuf, "namespace")));
         if (prio >= 5 || hal_log)
             fprintf(stderr, "guestlog %s/%.*s (%d): %.*s\n", pname,
                     (int)taglen, tag, pid, (int)msglen, msg);

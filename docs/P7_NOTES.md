@@ -88,3 +88,37 @@ beside an empty `rootfs/`; supervisor saw no build.props (30 seeded
 props) and no guest programs. fix2 repacks with `rootfs/` prefix,
 app clears the stale top-level dirs fix1 left and logs
 P4A-EXTRACT-FAIL if p7-test/build.prop are missing after extract.
+
+## P7 fix3 (device fix2: dalvikvm exit=1, app_process exit=134, no guestlog)
+Reproduced under qemu-aarch64 (host dir.system lines added only
+for the qemu copy; guest paths match on device). Chain of
+aborts, each fixed in the rootfs (local only):
+1. ld.config had only a `system` namespace, not linked to
+   default: nativebridge preload of public libs loaded a second
+   libc copy -> `TLS symbol "(null)" ... IE access model` abort.
+   Fix: exported com_android_art/com_android_i18n/
+   com_android_runtime/system namespaces (visible, non-isolated,
+   full search/permitted paths, cross-links with shared_libs),
+   system.links=default; bionic libs in system/lib64 are now
+   symlinks to the runtime APEX like stock.
+2. public.libraries.txt listed libs absent from the rootfs
+   (libaaudio/libamidi/libcamera2ndk/libicui18n/libicuuc/
+   libOpenMAXAL/libRS/libwebviewchromium...) -> preload fatal.
+   Trimmed to libs present.
+3. `Error finding namespace of apex: com_android_art` (above).
+4. libicu_jni.so + core-icu4j.jar + icudt72l.dat missing and
+   ANDROID_I18N_ROOT/ANDROID_TZDATA_ROOT unset -> i18n APEX
+   subset added, env set in p7-test, core-icu4j on bootclasspath.
+5. libGLESv1_CM stub was empty (glAlphaFunc missing for
+   libandroid_runtime) -> real guest lib.
+Diagnostics so this cannot hide again: p7-test captures
+stdout/stderr per attempt and echoes P7-ERR lines into DIAG
+(guest quota 18 -> 30, spin dropped from tier1), ART runs with
+-Xuse-stderr-logger, supervisor guestlog mirror also covers
+JNIHelp/ziparchive/LoadNativeLibrary/namespace at INFO.
+VM validation: qemu dalvikvm64 prints P7-HELLO + P7-JAVA PASS
+(exit=1 only from /data write, host path under qemu -L);
+app_process64 under qemu stops at /data/dalvik-cache creation
+(host /data), device provides it via p7-test mkdir.
+Rootfs marker `p7-fix3-namespaces-i18n`, tar 466 entries all
+with rootfs/ prefix (validated).
