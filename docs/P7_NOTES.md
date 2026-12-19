@@ -298,3 +298,8 @@ boot class) exit=137 NCDFE: app_process dispatch/options are
 the problem, not Hello. Fix13 tries app_process env-only (no
 -Xbootclasspath option) and -classpath pair, then previous.
 Marker `p7-fix13-app-options`.
+
+## P7 fix14 (fix13: all app_process variants NCDFE)
+Env-only and -classpath pair also exit137. Fix14 tries
+--application flag and slash class name dev/skernel/Hello.
+Marker `p7-fix14-application-slash`.

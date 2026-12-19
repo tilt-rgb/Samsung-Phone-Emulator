@@ -109,6 +109,18 @@ timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilat
 echo "P7 app_process-cp exit=$?"
 cat /data/p7-cp.out
 tail -n 6 /data/p7-cp.err | while IFS= read -r l; do echo "P7-ERR app_process-cp: $l"; done
+# fix14: all fix13 app_process variants NCDFE. Try second-loop
+# flags and slash class name.
+echo "P7-TRY app_process-application"
+timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH /system/bin --application dev.skernel.Hello >/data/p7-appl.out 2>/data/p7-appl.err
+echo "P7 app_process-application exit=$?"
+cat /data/p7-appl.out
+tail -n 6 /data/p7-appl.err | while IFS= read -r l; do echo "P7-ERR app_process-appl: $l"; done
+echo "P7-TRY app_process-slash"
+timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH /system/bin dev/skernel/Hello >/data/p7-slash.out 2>/data/p7-slash.err
+echo "P7 app_process-slash exit=$?"
+cat /data/p7-slash.out
+tail -n 6 /data/p7-slash.err | while IFS= read -r l; do echo "P7-ERR app_process-slash: $l"; done
 timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH /system/bin dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
 echo "P7 app_process exit=$?"
 cat /data/p7-app.out
