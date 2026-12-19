@@ -158,7 +158,7 @@ int sigaction(int sig,const void *act_,void *old_){
     struct bionic_sigaction *old=old_;
     if(sig==34){
         if(old)memset(old,0,sizeof(*old));
-        put("SKERNEL-CRASH sigaction(34) faked fix51\n");
+        put("SKERNEL-CRASH sigaction(34) faked fix52\n");
         return 0;
     }
     kv("SKERNEL-CRASH sigaction sig=",(unsigned long)sig);
@@ -177,11 +177,49 @@ int sigaction(int sig,const void *act_,void *old_){
         old->mask=kold.mask[0];}
     return 0;
 }
+/* fix52: host app seccomp ERRNOs mount() before the supervisor
+ * seccomp-notify ever sees it (same as rt_sigaction(34) in
+ * fix31/32; fake unshare in supervisor worked fix51, then
+ * mount MS_SLAVE fatal at Zygote.cpp:2229). Interpose the
+ * namespace family in the preload lib and fake success: the
+ * guest namespace is already virtual via supervisor path
+ * translation, untrusted_app cannot create real namespaces.
+ * Bionic signatures from sys/mount.h / unistd.h / sched.h. */
+static void putsafe(const char *s){put(s?s:"(null)");}
+int mount(const char *src,const char *tgt,const char *fstype,
+          unsigned long flags,const void *data){
+    (void)data;
+    put("SKERNEL-CRASH mount faked fix52 src=");putsafe(src);
+    put(" tgt=");putsafe(tgt);
+    put(" fstype=");putsafe(fstype);
+    kv(" flags=",flags);
+    return 0;
+}
+int umount2(const char *tgt,int flags){
+    put("SKERNEL-CRASH umount2 faked fix52 tgt=");putsafe(tgt);
+    kv(" flags=",(unsigned long)(unsigned)flags);
+    return 0;
+}
+int umount(const char *tgt){
+    put("SKERNEL-CRASH umount faked fix52 tgt=");putsafe(tgt);
+    put("\n");
+    return 0;
+}
+int setns(int fd,int nstype){
+    kv("SKERNEL-CRASH setns faked fix52 fd=",(unsigned long)fd);
+    kv("SKERNEL-CRASH setns nstype=",(unsigned long)nstype);
+    return 0;
+}
+int chroot(const char *path){
+    put("SKERNEL-CRASH chroot faked fix52 path=");putsafe(path);
+    put("\n");
+    return 0;
+}
 __attribute__((constructor)) static void init(void){
     struct bionic_sigaction sa;memset(&sa,0,sizeof(sa));
     sa.handler=(void *)handler;sa.flags=SA_SIGINFO;
     sigaction(SIGSEGV,&sa,0);
     sigaction(SIGBUS,&sa,0);
     sigaction(SIGABRT,&sa,0);
-    put("SKERNEL-CRASH handler installed fix51\n");
+    put("SKERNEL-CRASH handler installed fix52\n");
 }

@@ -745,3 +745,17 @@ socket fd (ANDROID_SOCKET_zygote not provided by init),
 startSystemServer fork, runSelectLoop. Marker
 `p7-fix51-unshare`, handler fix51. Own source only, no guest
 files in repo.
+
+## P7 fix52 mount interposer in preload lib
+Fix51 log: fake unshare(flags=0x20000) worked, preload
+complete again, then JNI FatalError Failed to mount() rootfs
+as MS_SLAVE (Zygote.cpp:2229). No supervisor fake-mount log
+line: host app seccomp ERRNOs mount() before seccomp-notify
+sees it, same as rt_sigaction(34) in fix31/32. Fix52:
+mount/umount2/umount/setns/chroot interposers added to the
+LD_PRELOAD crash lib (nostdlib, SONAME, -mno-outline-atomics,
+no undefined), logging SKERNEL-CRASH mount faked fix52 with
+src/tgt/fstype/flags and returning 0; guest namespace is
+already virtual via supervisor path translation. Marker
+`p7-fix52-mount`, handler fix52. Own source only, no guest
+files in repo.
