@@ -610,26 +610,26 @@ static const JNINativeMethod m_android_graphics_animation_NativeInterpolatorFact
     {"createPathInterpolator", "([F[F)J", (void*)ret_dummy},
 };
 static const JNINativeMethod m_android_graphics_fonts_Font_Builder[] = {
-    {"nAddAxis", "(JIF)V", (void*)ret_void},
+    {"nAddAxis", "(JIF)V", (void*)font_builder_naddaxis},
     {"nBuild", "(JLjava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/String;IZI)J", (void*)font_builder_nbuild},
     {"nClone", "(JJIZI)J", (void*)font_builder_nclone},
-    {"nInitBuilder", "()J", (void*)ret_dummy},
+    {"nInitBuilder", "()J", (void*)font_builder_ninit},
 };
 static const JNINativeMethod m_android_graphics_fonts_Font[] = {
     {"nCloneFont", "(J)J", (void*)font_clone_font},
     {"nGetAvailableFontSet", "()[J", (void*)ret_empty_long_array},
-    {"nGetAxisCount", "(J)I", (void*)ret_zero},
-    {"nGetAxisInfo", "(JI)J", (void*)ret_dummy},
+    {"nGetAxisCount", "(J)I", (void*)font_axis_count},
+    {"nGetAxisInfo", "(JI)J", (void*)font_axis_info},
     {"nGetBufferAddress", "(J)J", (void*)ret_dummy},
     {"nGetFontMetrics", "(JJLandroid/graphics/Paint$FontMetrics;)F", (void*)ret_float0},
-    {"nGetFontPath", "(J)Ljava/lang/String;", (void*)ret_empty_string},
+    {"nGetFontPath", "(J)Ljava/lang/String;", (void*)font_get_path},
     {"nGetGlyphBounds", "(JIJLandroid/graphics/RectF;)F", (void*)ret_float0},
-    {"nGetIndex", "(J)I", (void*)ret_zero},
-    {"nGetLocaleList", "(J)Ljava/lang/String;", (void*)ret_empty_string},
+    {"nGetIndex", "(J)I", (void*)font_get_index},
+    {"nGetLocaleList", "(J)Ljava/lang/String;", (void*)font_get_locale},
     {"nGetMinikinFontPtr", "(J)J", (void*)ret_dummy},
     {"nGetPackedStyle", "(J)I", (void*)font_packed_style},
     {"nGetReleaseNativeFont", "()J", (void*)ret_dummy},
-    {"nGetSourceId", "(J)I", (void*)ret_zero},
+    {"nGetSourceId", "(J)I", (void*)font_get_source_id},
     {"nNewByteBuffer", "(J)Ljava/nio/ByteBuffer;", (void*)font_new_byte_buffer},
 };
 static const JNINativeMethod m_android_graphics_fonts_FontFamily_Builder[] = {

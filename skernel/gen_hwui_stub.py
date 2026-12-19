@@ -34,12 +34,32 @@ def impl_for(name, sig, cls=""):
         return "font_builder_nbuild"
     if cls == "Landroid/graphics/fonts/Font$Builder;" and name == "nClone":
         return "font_builder_nclone"
+    # fix79: axes/path/locale/ttc/sourceId must round-trip (see
+    # hwui_stub.h); dropped axes + path=null made Font identity
+    # collapse in FontFamily$Builder.addFont duplicate check.
+    if cls == "Landroid/graphics/fonts/Font$Builder;" and name == "nInitBuilder":
+        return "font_builder_ninit"
+    if cls == "Landroid/graphics/fonts/Font$Builder;" and name == "nAddAxis":
+        return "font_builder_naddaxis"
+    if cls == "Landroid/graphics/fonts/Font;":
+        return {
+            "nGetAxisCount": "font_axis_count",
+            "nGetAxisInfo": "font_axis_info",
+            "nGetFontPath": "font_get_path",
+            "nGetLocaleList": "font_get_locale",
+            "nGetIndex": "font_get_index",
+            "nGetSourceId": "font_get_source_id",
+        }.get(name) or impl_for_generic(name, sig)
     # fix77: Font packed style must carry real weight/slant (see
     # hwui_stub.h); generic dummies kill system_server Typeface init.
     if name == "nGetPackedStyle":
         return "font_packed_style"
     if name == "nCloneFont":
         return "font_clone_font"
+    return impl_for_generic(name, sig)
+
+
+def impl_for_generic(name, sig):
     ret = sig[sig.rindex(")") + 1:]
     if ret == "V":
         return "ret_void"

@@ -1370,3 +1370,51 @@ Packaging as fix76/77 (tar 172MB rootfs/ prefix, placeholder
 + stored injection, zipalign/apksigner same cert); verified
 tar listing in final APK (932 entries, marker, fonts,
 p7-test) and extraction simulation. Own source only.
+
+fix79 (font axes/path + arena aliasing): device log fix78
+referent resolved, Entered system server,
+InitBeforeStartServices ok, new FATAL same
+Typeface.loadPreinstalledSystemFontMap:
+IllegalArgumentException "Font {path=null,
+style=weight=400/slant=0, axes=, buffer=Roboto-Regular
+cap=2371712} has already been added" at
+FontFamily$Builder.addFont:105 <- SystemFonts
+.createFontFamily <- appendNamedFamilyList. Dex-proven
+identifier: FontFamily$Builder.makeStyleIdentifier is ONLY
+weight | slant<<16 -- axes/path/sourceId do NOT compose it,
+so storing axes alone cannot change addFont. Guest
+fonts.xml audited: NO named family has duplicate
+weight/slant (sans-serif and sans-serif-condensed are 18
+unique combos each of variable Roboto-Regular, differing
+by wdth 100 vs 75; buffer cap matches Roboto-Regular.ttf).
+Duplicate therefore stub-side: nAddAxis was ret_void and
+nGetAxisCount ret_zero (axes= empty), nGetFontPath empty
+(path=null), nGetSourceId always 0, and the dummy arena
+wrap was broken -- past 8MB/256B=32768 objects dummy_off
+kept growing and every later dummy_obj returned arena+0,
+so all native dummies aliased one object and overwrote
+each other's vtable/refcount/packed-style/buffer slots.
+Fix79: arena 8MB->64MB BSS, wrap by modulo so slots keep
+rotating; Font$Builder.nInitBuilder returns a dummy
+builder, nAddAxis records (tag,value) pairs, nBuild copies
+axes + path/locale global refs + ttcIndex + unique
+sourceId into the Font dummy (slots 4-8, axes 9..24);
+nGetAxisCount/nGetAxisInfo (long tag<<32|floatbits,
+dex-proven in Font.getAxes), nGetFontPath, nGetLocaleList,
+nGetIndex, nGetSourceId answer stored values; nClone
+copies them (builder axes win), nCloneFont copies all.
+Packed style fix77 and buffer global fix78 untouched.
+First 48 nBuild log weight/slant/axes/dummy_off/path
+(skernel-hwui, in P7-KEY grep) so any repeat duplicate
+names the family and whether weights arrive distinct.
+gen_hwui_stub.py special-cases Font/Font$Builder by
+class+name. Marker p7-fix79-fontaxes, log bump fix79.
+Preload clang -fno-builtin, memset byte loop no self-call,
+exports identical; hwui stub exports identical, SONAME
+libhwui.so, no undefined. Supervisor musl, no glibc.
+Packaging as fix76-78 (tar rootfs/ prefix 932 entries,
+placeholder + stored injection, zipalign/apksigner same
+cert 2e75d2f5); verified tar listing inside final APK by
+stream (marker, p7-test fix79, libhwui nBuild log, crash
+handler fix79, Roboto) -- /tmp was full, no file
+extraction sim this round. Own source only.
