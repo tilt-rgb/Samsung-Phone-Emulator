@@ -585,3 +585,18 @@ audit missing=0 for all four. Add framework-res.apk
 etc/fonts.xml + Roboto/DroidSans subset. Marker
 `p7-fix41-androidfw`, handler fix41. Rootfs contents only,
 no guest files in repo.
+
+## P7 fix42 libjavacrypto at preloadResources
+Fix41 log: P6A PASS frames395, dalvikvm exit0, zygote and
+zygote-ss "begin preload" OK, die preloadResources
+UnsatisfiedLinkError libjavacrypto.so not found via
+OverlayConfig.getZygoteInstance /
+AssetManager.createSystemAssetsInZygoteLocked.
+libjavacrypto lives in conscrypt APEX payload (225808B);
+rootfs libcrypto/libssl already real with same exports as
+conscrypt copies (audit: covers javacrypto undefs), so
+only libjavacrypto.so added to system/lib64. loadLibrary
+audit of framework jars: remaining missing lib*.so strings
+are Samsung voice/monochrome/uibc, not preload path.
+Marker `p7-fix42-javacrypto`, handler fix42. Rootfs
+contents only, no guest files in repo.
