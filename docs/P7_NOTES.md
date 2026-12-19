@@ -338,3 +338,10 @@ BOOTCLASSPATH includes APEX module jars. Fix19 extracts all
 framework-*.jar + conscrypt/updatable-media/ipsec from the
 guest APEX payloads into rootfs and appends to BOOTCLASSPATH.
 Marker `p7-fix19-apex-jars`.
+
+## P7 fix20 drop services/connectivity-t
+Fix19: NCDFE gone, app_process now SIGSEGV 139 after
+SemAffinityControl register. Duplicate classes from
+services.jar / framework-connectivity-t.jar are suspects.
+Fix20 drops both from BOOTCLASSPATH. Marker
+`p7-fix20-no-services`.
