@@ -1029,3 +1029,31 @@ p7-test P7-KEY grep fix66|CAPBSET|fs_prepare|mkdir
 parents|setgroups|setres|PR_SET_SECCOMP|setcontext|
 SystemServer. Marker `p7-fix66-setgroups`, handler
 fix66. Own source only, no guest files in repo.
+
+## P7 fix67 set_sched_policy interposers (cgroup profile EPERM)
+Fix66 log: identity passed whole (setgroups n=28, setresgid
+1000, PR_SET_SECCOMP faked), forkSystemServer forked again
+(child 3227, parent Accepting), child died JNI FatalError
+Zygote.cpp:768 set_sched_policy(0,-1) EPERM. Cause proven:
+set_sched_policy is libprocessgroup (T there, U in guest
+libandroid_runtime; not libcutils), policy -1 = SP_DEFAULT
+(disasm maps -1 to profile index 0); real call writes the
+pid into host cgroup tasks files, supervisor classify()
+passes /dev/ paths through to the host, and untrusted_app
+cannot write host cgroups. set_cpuset_policy just before it
+is skipped only because cpusets_enabled() is false (no
+/dev/cgroup_info/cgroup.rc). Fix67 crash_handler.c
+interposes set/get_sched_policy + set/get_cpuset_policy,
+storing the policy per-process, each fake logging once
+with fix67 marker; supervisor defense: fake_file_content
+serves empty writable memfds for /dev/{cpuset,cpuctl,
+stune,blkio,memcg,freezer}/... direct cgroup writes
+(/dev/cgroup_info deliberately not faked). Rest of
+SpecializeCommon audited in disasm: setresuid/setrlimit/
+capset already faked fix66, prctl warn-only, selinux
+setcontext/setcon already virtual (attr/current +
+/sys/fs/selinux in supervisor, seapp_contexts seeded
+fix66). p7-test P7-KEY grep fix67|set_sched_policy|
+set_cpuset_policy|CAPBSET|... Marker
+`p7-fix67-schedpolicy`, handler fix67. Own source only,
+no guest files in repo.

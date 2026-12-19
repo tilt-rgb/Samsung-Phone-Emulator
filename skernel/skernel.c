@@ -2093,6 +2093,26 @@ static int is_attr_current(const char *guest) {
 static const char *fake_file_content(const char *guest, char *buf, size_t cap,
                                      struct tracee *t, size_t *len_out) {
     if (len_out) *len_out = 0;
+    if (!strncmp(guest, "/dev/cpuset/", 12) ||
+        !strncmp(guest, "/dev/cpuctl/", 12) ||
+        !strncmp(guest, "/dev/stune/", 11) ||
+        !strncmp(guest, "/dev/blkio/", 11) ||
+        !strncmp(guest, "/dev/memcg/", 11) ||
+        !strncmp(guest, "/dev/freezer/", 13)) {
+        /* fix67 defense: guest cgroup controller files (tasks/
+         * procs/cgroup.procs writes from libprocessgroup task
+         * profiles). classify() passes /dev/ paths to the host, so
+         * set_sched_policy(0,-1) wrote the host cpuset tasks
+         * file as untrusted_app -> EPERM, fatal at
+         * Zygote.cpp:768. Preload interposes set/get_sched_
+         * policy + set/get_cpuset_policy; direct writers get
+         * an empty writable memfd here. /dev/cgroup_info is
+         * deliberately NOT faked: cpusets_enabled() must stay
+         * false so set_cpuset_policy stays skipped. */
+        buf[0] = 0;
+        if (len_out) *len_out = 0;
+        return buf;
+    }
     if (is_attr_current(guest)) {
         /* /proc/<pid>/attr/current answers that process's domain;
          * self/thread-self answers the caller's. */
