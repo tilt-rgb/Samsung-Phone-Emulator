@@ -38,7 +38,14 @@ export ANDROID_ART_ROOT=/apex/com.android.art
 export ANDROID_I18N_ROOT=/apex/com.android.i18n
 export ANDROID_TZDATA_ROOT=/apex/com.android.tzdata
 CORE=/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar:/apex/com.android.i18n/javalib/core-icu4j.jar
-export BOOTCLASSPATH=$CORE:/system/framework/framework.jar:/system/framework/ext.jar
+# fix6: device fix5 passed ProtectStack (ART + RuntimeInit up),
+# then FATAL NoClassDefFoundError "Class not found using the
+# boot class loader". Bootclasspath was only framework+ext;
+# real bootclasspath.pb also lists framework-graphics,
+# telephony-common, voip-common, ims-common, knoxsdk, tcmiface,
+# telephony-ext, QPerformance, UxPerformance, esecomm.
+# Rootfs fix6 adds those jars; use the real list/order here.
+export BOOTCLASSPATH=$CORE:/system/framework/framework.jar:/system/framework/framework-graphics.jar:/system/framework/ext.jar:/system/framework/telephony-common.jar:/system/framework/voip-common.jar:/system/framework/ims-common.jar:/system/framework/knoxsdk.jar:/system/framework/tcmiface.jar:/system/framework/telephony-ext.jar:/system/framework/QPerformance.jar:/system/framework/UxPerformance.jar:/system/framework/esecomm.jar
 export DEX2OATBOOTCLASSPATH=$CORE
 export CLASSPATH=/system/framework/skernel-hello.jar
 mkdir -p /data/dalvik-cache/arm64 /data/local/tmp
@@ -48,12 +55,12 @@ echo "P7-TRY dalvikvm64"
 timeout 25 /apex/com.android.art/bin/dalvikvm64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$CORE -cp /system/framework/skernel-hello.jar dev.skernel.Hello >/data/p7-dalvik.out 2>/data/p7-dalvik.err
 echo "P7 dalvikvm exit=$?"
 cat /data/p7-dalvik.out
-head -n 25 /data/p7-dalvik.err | while IFS= read -r l; do echo "P7-ERR dalvikvm: $l"; done
+{ head -n 12 /data/p7-dalvik.err; echo P7-ERR-SNIP; tail -n 18 /data/p7-dalvik.err; } | while IFS= read -r l; do echo "P7-ERR dalvikvm: $l"; done
 if [ -f /data/p7-hello.txt ]; then echo "P7 file:"; cat /data/p7-hello.txt; fi
 echo "P7-TRY app_process64"
 timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH -classpath /system/framework/skernel-hello.jar /system/bin dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
 echo "P7 app_process exit=$?"
 cat /data/p7-app.out
-head -n 25 /data/p7-app.err | while IFS= read -r l; do echo "P7-ERR app_process: $l"; done
+{ head -n 12 /data/p7-app.err; echo P7-ERR-SNIP; tail -n 18 /data/p7-app.err; } | while IFS= read -r l; do echo "P7-ERR app_process: $l"; done
 if [ -f /data/p7-hello.txt ]; then echo "P7 file:"; cat /data/p7-hello.txt; fi
 echo "P7-TEST DONE"

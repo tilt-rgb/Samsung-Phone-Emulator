@@ -213,3 +213,19 @@ VMA end. Bionic then finds the fake stack VMA in the real maps and
 stack_base = fake_top - RLIMIT_STACK = fake_base + 64KB guard, mapped.
 Rootfs marker `p7-fix5-procstat-startstack`. Device retest decides
 P7-HELLO / P7-JAVA PASS / P7-RESULT PASS.
+
+## P7 fix6 (device fix5: ProtectStack passed, NoClassDefFoundError boot loader)
+Fix5 device photo (2026-12-19): ART and RuntimeInit came up
+(SemAffinityControl register, commonInit), then FATAL EXCEPTION
+main: `java.lang.NoClassDefFoundError: Class not found using the
+boot class loader`, KillApplicationHandler NPE on missing
+ActivityManager, SIG 9. So fix5 fake /proc/self/stat worked;
+next blocker is boot classpath completeness. p7-test had only
+framework.jar+ext.jar; guest `etc/classpaths/bootclasspath.pb`
+lists framework, framework-graphics, ext, telephony-common,
+voip-common, ims-common, knoxsdk, tcmiface, telephony-ext,
+QPerformance, UxPerformance, esecomm (+ core-icu4j). Fix6 adds
+those 10 jars to the rootfs (local only) and uses the real
+list/order in BOOTCLASSPATH; P7-ERR capture now head+tail so
+the first error lines cannot be cut. Rootfs marker
+`p7-fix6-bootclasspath`. Supervisor unchanged from fix5.
