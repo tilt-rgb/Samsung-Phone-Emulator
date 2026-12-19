@@ -676,9 +676,30 @@ static uintptr_t build_stack(const struct loaded *prog,
 /* ------------------------------------------------------------------ */
 /* Close fds with FD_CLOEXEC (execve semantics). Enumerate via
  * /proc/self/fd with magic dirfd; fall back to a bounded scan. */
+/* fix62: enumerate THIS (guest) process's fds. The old code opened
+ * "/proc/self/fd" with MAGIC_DIRFD, which the supervisor performs
+ * as-is in ITS OWN process and ADDFDs the directory fd into the
+ * guest -- so getdents listed the SUPERVISOR's fds, not the guest's,
+ * and close_inherited_fds never closed the sh script fd10 (fix61
+ * log: still Not allowlisted (10): /system/bin/p7-test, guest path
+ * via the fix60 readlink fallback). Open /proc/<guest-pid>/fd
+ * instead: supervisor opens that directory and ADDFDs it; getdents
+ * on it lists the guest's fds. getpid is not intercepted (real pid).
+ * Manual path build: handler runs with guest TLS, no snprintf. */
+static long open_guest_fd_dir(void) {
+    char path[32] = "/proc/";
+    long pid = RS(__NR_getpid, 0);
+    char digits[12]; int nd = 0;
+    if (pid <= 0) return -1;
+    while (pid > 0) { digits[nd++] = (char)('0' + pid % 10); pid /= 10; }
+    int k = 6;
+    while (nd > 0) path[k++] = digits[--nd];
+    path[k++] = '/'; path[k++] = 'f'; path[k++] = 'd'; path[k] = 0;
+    return RS(__NR_openat, MAGIC_DIRFD, (long)path,
+              O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+}
 static void close_cloexec_fds(void) {
-    long dfd = RS(__NR_openat, MAGIC_DIRFD, (long)"/proc/self/fd",
-                  O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    long dfd = open_guest_fd_dir();
     if (dfd >= 0) {
         char buf[8192];
         for (;;) {
@@ -720,8 +741,7 @@ static void close_cloexec_fds(void) {
  * exec'ing app_process64; zygote fd allowlist then sees only
  * stdio + init sockets (+ whatever app_process opens itself). */
 static void close_inherited_fds(void) {
-    long dfd = RS(__NR_openat, MAGIC_DIRFD, (long)"/proc/self/fd",
-                  O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    long dfd = open_guest_fd_dir();
     if (dfd >= 0) {
         char buf[8192];
         for (;;) {
@@ -1909,6 +1929,10 @@ static void tracee_tombstone_fd(struct tracee *t, int fd) {
         if (s->tgid != t->tgid) continue;
         for (int i = 0; i < s->nfds; i++)
             if (s->fds[i].fd == fd && s->fds[i].kind == FDK_NORMAL) {
+                if (fd == 10)
+                    fprintf(g_log, "  close fd10 fix62 pid=%d "
+                            "record=%s -> tombstone /dev/null\n",
+                            t->tgid, s->fds[i].path);
                 s->fds[i].kind = FDK_TOMBSTONE;
                 snprintf(s->fds[i].path, PATH_MAX, "/dev/null");
                 found = 1;
@@ -6402,14 +6426,29 @@ static void handle_path_op(int nfd, struct seccomp_notif *req,
                 snprintf(lp, sizeof(lp), "/proc/%d/fd/%d",
                          t->tgid, fdnum);
                 ssize_t m = readlink(lp, tgt, sizeof(tgt) - 1);
-                if (m > 0) {
+                if (m <= 0) {
+                    /* fix62: fd already closed (inherited script
+                     * fd10 after close_inherited_fds): answer the
+                     * allowlisted /dev/null, not ENOENT/guest path. */
+                    snprintf(guest_tgt, sizeof(guest_tgt), "/dev/null");
+                    fp = guest_tgt;
+                    fprintf(g_log, "  readlink fd fix62 pid=%d fd=%d "
+                            "closed -> /dev/null\n", t->tgid, fdnum);
+                } else {
                     tgt[m] = 0;
                     size_t rl = strlen(g_rootfs);
                     if (rl && !strncmp(tgt, g_rootfs, rl) &&
-                        tgt[rl] == '/')
+                        tgt[rl] == '/') {
+                        /* fix62: guest rootfs path (e.g.
+                         * /system/bin/p7-test) is NOT in the zygote
+                         * fd allowlist either (fix61); answer
+                         * /dev/null for record-less inherited fds. */
                         snprintf(guest_tgt, sizeof(guest_tgt),
-                                 "%s", tgt + rl);
-                    else if (tgt[0] == '/' &&
+                                 "/dev/null");
+                        fprintf(g_log, "  readlink fd fix62 pid=%d "
+                                "fd=%d guest=%s -> /dev/null\n",
+                                t->tgid, fdnum, tgt + rl);
+                    } else if (tgt[0] == '/' &&
                              strncmp(tgt, "/dev/", 5) &&
                              strncmp(tgt, "/proc/", 6) &&
                              strncmp(tgt, "/sys/", 5))

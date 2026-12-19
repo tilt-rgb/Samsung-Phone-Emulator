@@ -922,3 +922,19 @@ close_cloexec_fds), so the sh script fd10 never reaches zygote
 and its forkSystemServer fd allowlist scan. New run_try shape
 verified rc=0 in guest mksh under qemu (VM only, not device).
 Marker `p7-fix61-execfd`, handler fix61. Own source only.
+
+## P7 fix62 guest fd dir enumeration (supervisor /proc/self bug)
+Fix61 log: attempts complete, plain zygote Accepting, zygote-ss
+forkSystemServer still died "Not allowlisted (10):
+/system/bin/p7-test" (guest path via fix60 readlink fallback).
+Cause proven in code: close_inherited_fds/close_cloexec_fds opened
+"/proc/self/fd" with MAGIC_DIRFD, which the supervisor performs
+as-is in its OWN process and ADDFDs the directory into the guest,
+so getdents listed the supervisor's fds, not the guest's; the sh
+script fd10 was never closed. Fix62: open_guest_fd_dir() builds
+/proc/<guest-pid>/fd (getpid not intercepted, manual path build,
+handler TLS) for both close helpers; readlink /proc/self/fd
+fallback answers /dev/null for closed fds and for record-less
+rootfs guest paths (not allowlisted either), with supervisor log
+lines readlink fd fix62 / close fd10 fix62 naming the record.
+Marker `p7-fix62-fdproc`, handler fix62. Own source only.
