@@ -472,3 +472,22 @@ linkerconfig/ld.config.txt; supervisor hal-open mirror now
 also logs libart/libopenjdk/libjavacore/libandroid_runtime
 opens with pid+path to correlate which copy loads where.
 Marker `p7-fix36-artns`.
+
+## P7 fix37 JNI libs for ZygoteInit/SystemServer
+Fix36 log: JVM_NativeLoad SIGSEGV gone. ZygoteInit.main runs
+Java, dies UnsatisfiedLinkError libstats_jni.so not found at
+StatsLog.<clinit> via FrameworkStatsLog.write ZygoteInit:1030.
+app-crash (RuntimeInit.commonInit TrafficStats) dies on
+libframework-connectivity-tiramisu-jni.so. Both live in APEX
+payloads (os.statsd / tethering), not system/lib64. Fix37
+adds to rootfs/system/lib64 (all ld.config namespaces are
+non-isolated, /system searched first): seeds libstats_jni,
+libframework-connectivity-tiramisu-jni,
+libframework-connectivity-jni, libandroid_servers (System-
+Server loadLibrary), libservices, librs_jni, libvkjni,
+libaudioeffect_jni, libmediacapture_jni, plus full
+DT_NEEDED closure = 157 libs, 27.7MB uncompressed, zero
+unresolved (vendor/system_ext/adbd-apex libs included).
+Skipped libmedia_jni/libheifcodec_jni closures (~20/18MB,
+not early path). Rootfs contents only, no guest files in
+repo. Marker `p7-fix37-jnilibs`, handler fix37.
