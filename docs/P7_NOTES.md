@@ -1097,3 +1097,31 @@ fix67 -> fix68, p7-test P7-KEY grep fix68|ZygoteProcess|
 unix connect|SO_PEERCRED|accept fix68|... Marker
 `p7-fix68-zygotesock`, handler fix68. Own source only, no
 guest files in repo.
+
+## P7 fix69 memset self-recursion (fix68 preload toolchain regression)
+Fix68 log: rootfs-version=p7-fix68-zygotesock, P3-P6 ok,
+unix connect fix68 ok (logdw/property_service), dalvikvm
+exit=0, but every app_process attempt (app/zygote/zygote-ss)
+died exit=139 in ~1s, bytes=479 (3 sigaction dumps +
+"handler installed fix68"), no preload/fork/connect from the
+child; P7-RESULT PASS kept. Cause PROVEN in disasm, not the
+fix68 supervisor socket code (none of its new paths logged
+before the deaths: no SO_PEERCRED, no abstract connect, no
+accept): the fix68 preload libskernel-crash.so was rebuilt
+with GCC (69792B, .comment GCC 13.3) while fix67 was
+clang/LLD (21528B). GCC loop-idiom recognition turned
+crash_handler.c's own memset loop into `bl memset@plt` --
+itself, since the preload interposes memset guest-wide.
+First guest memset after the constructor recursed to stack
+overflow; SIGSEGV handler on the exhausted stack could not
+dump (hence bytes=479, no registers). Fix67 clang memset is
+an inlined vector loop. Fix69: memset stores through a
+volatile pointer (defeats idiom recognition on any
+toolchain; verified GCC build now emits a real loop too),
+preload rebuilt with clang -fno-builtin like fix67, disasm
+checked: memset is a byte loop, no self-call, same 31
+exports, only memcpy undefined. Supervisor fix68 socket
+translation + SO_PEERCRED kept, log markers bumped to
+fix69. p7-test P7-KEY grep fix69|... Marker
+`p7-fix69-memset`, handler fix69. Own source only, no guest
+files in repo.
