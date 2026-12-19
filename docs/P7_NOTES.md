@@ -1281,3 +1281,33 @@ listing prefix/marker/p7-test/new jars, local extraction
 simulation into a clean dir (rootfs/system/etc/
 skernel-rootfs-version + p*-test present). Own source
 only, no guest jars in repo.
+
+## P7 fix76 system fonts seed (Typeface weight)
+Device log fix75: extraction ok, Entered the Android
+system server, InitBeforeStartServices complete 1510ms,
+NCDFE SystemServiceRegistry gone. New wall in
+SystemServer.run:1264 Typeface.loadPreinstalledSystemFontMap
+-> SystemFonts.buildSystemFallback -> FontFamily$Builder ->
+Font.getStyle -> FontStyle IllegalArgumentException
+"weight value must be [1,1000]" FATAL. Cause proven:
+rootfs had the full guest /system/etc/fonts.xml (70KB,
+identical to super_dump) but only 4 files in /system/fonts
+(DroidSans, DroidSansMono, Roboto-Regular,
+RobotoStatic-Regular); families referencing missing font
+files get weight 0 from native Minikin. Fix76 seeds all
+110 font files referenced by fonts.xml from super_dump
+system/fonts (43,050,720B; 113 files total in dir incl.
+preexisting extras; no product/system_ext/vendor fonts.xml
+exists in guest). Marker p7-fix76-fonts, log bump fix76,
+P7-KEY +Typeface/FontConfig tags. Preload clang
+-fno-builtin (fix69 lesson), memset disasm byte loop no
+self-call, exports identical. Supervisor musl recompiled
+353504B, no glibc. Packaging: rootfs tar 172,706,210B
+(932 entries, rootfs/ prefix) exceeds aapt2 asset write
+("Invalid entry name"), so APK built via build.sh with
+placeholder asset, real tar injected stored via zip, then
+zipalign -p + apksigner same debug cert. Verified: tar
+listing prefix/marker/fonts/p7-test in final APK,
+extraction simulation clean dir, zipalign -c ok, v2/v3
+sign, resources.arsc stored. Own source only, no guest
+fonts in repo.

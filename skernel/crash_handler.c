@@ -182,7 +182,7 @@ int sigaction(int sig,const void *act_,void *old_){
     struct bionic_sigaction *old=old_;
     if(sig==34){
         if(old)memset(old,0,sizeof(*old));
-        put("SKERNEL-CRASH sigaction(34) faked fix75\n");
+        put("SKERNEL-CRASH sigaction(34) faked fix76\n");
         return 0;
     }
     kv("SKERNEL-CRASH sigaction sig=",(unsigned long)sig);
@@ -213,29 +213,29 @@ static void putsafe(const char *s){put(s?s:"(null)");}
 int mount(const char *src,const char *tgt,const char *fstype,
           unsigned long flags,const void *data){
     (void)data;
-    put("SKERNEL-CRASH mount faked fix75 src=");putsafe(src);
+    put("SKERNEL-CRASH mount faked fix76 src=");putsafe(src);
     put(" tgt=");putsafe(tgt);
     put(" fstype=");putsafe(fstype);
     kv(" flags=",flags);
     return 0;
 }
 int umount2(const char *tgt,int flags){
-    put("SKERNEL-CRASH umount2 faked fix75 tgt=");putsafe(tgt);
+    put("SKERNEL-CRASH umount2 faked fix76 tgt=");putsafe(tgt);
     kv(" flags=",(unsigned long)(unsigned)flags);
     return 0;
 }
 int umount(const char *tgt){
-    put("SKERNEL-CRASH umount faked fix75 tgt=");putsafe(tgt);
+    put("SKERNEL-CRASH umount faked fix76 tgt=");putsafe(tgt);
     put("\n");
     return 0;
 }
 int setns(int fd,int nstype){
-    kv("SKERNEL-CRASH setns faked fix75 fd=",(unsigned long)fd);
+    kv("SKERNEL-CRASH setns faked fix76 fd=",(unsigned long)fd);
     kv("SKERNEL-CRASH setns nstype=",(unsigned long)nstype);
     return 0;
 }
 int chroot(const char *path){
-    put("SKERNEL-CRASH chroot faked fix75 path=");putsafe(path);
+    put("SKERNEL-CRASH chroot faked fix76 path=");putsafe(path);
     put("\n");
     return 0;
 }
@@ -254,7 +254,7 @@ int prctl(int option,unsigned long a,unsigned long b,
     if(option==24/*PR_CAPBSET_DROP*/){
         static int logged;
         if(!logged){logged=1;
-            kv("SKERNEL-CRASH prctl CAPBSET_DROP faked fix75 cap=",a);}
+            kv("SKERNEL-CRASH prctl CAPBSET_DROP faked fix76 cap=",a);}
         return 0;
     }
     if(option==22/*PR_SET_SECCOMP*/){
@@ -266,7 +266,7 @@ int prctl(int option,unsigned long a,unsigned long b,
          * guest seccomp is virtual like its namespace. */
         static int logged;
         if(!logged){logged=1;
-            kv("SKERNEL-CRASH prctl PR_SET_SECCOMP faked fix75 mode=",a);}
+            kv("SKERNEL-CRASH prctl PR_SET_SECCOMP faked fix76 mode=",a);}
         return 0;
     }
     long r=sys5(167,option,(long)a,(long)b,(long)c,(long)d);
@@ -308,7 +308,7 @@ int setgroups(unsigned long size,const unsigned *list){
     unsigned long n=size>64?64:size;
     for(unsigned long i=0;i<n;i++)id_groups[i]=list?list[i]:0;
     id_ngroups=(int)n;
-    id_log(1,"SKERNEL-CRASH setgroups faked fix75 n=",size);
+    id_log(1,"SKERNEL-CRASH setgroups faked fix76 n=",size);
     return 0;
 }
 int getgroups(int size,unsigned *list){
@@ -326,46 +326,46 @@ int setresgid(unsigned r,unsigned e,unsigned s){
     (void)s;
     if(r!=0xffffffffU)id_gid=(int)r;
     if(e!=0xffffffffU)id_egid=(int)e;
-    id_log(2,"SKERNEL-CRASH setresgid faked fix75 gid=",e);
+    id_log(2,"SKERNEL-CRASH setresgid faked fix76 gid=",e);
     return 0;
 }
 int setresuid(unsigned r,unsigned e,unsigned s){
     (void)s;
     if(r!=0xffffffffU)id_uid=(int)r;
     if(e!=0xffffffffU)id_euid=(int)e;
-    id_log(4,"SKERNEL-CRASH setresuid faked fix75 uid=",e);
+    id_log(4,"SKERNEL-CRASH setresuid faked fix76 uid=",e);
     return 0;
 }
 int setgid(unsigned g){
     id_gid=id_egid=(int)g;
-    id_log(8,"SKERNEL-CRASH setgid faked fix75 gid=",g);
+    id_log(8,"SKERNEL-CRASH setgid faked fix76 gid=",g);
     return 0;
 }
 int setuid(unsigned u){
     id_uid=id_euid=(int)u;
-    id_log(16,"SKERNEL-CRASH setuid faked fix75 uid=",u);
+    id_log(16,"SKERNEL-CRASH setuid faked fix76 uid=",u);
     return 0;
 }
 int setregid(unsigned r,unsigned e){
     if(r!=0xffffffffU)id_gid=(int)r;
     if(e!=0xffffffffU)id_egid=(int)e;
-    id_log(32,"SKERNEL-CRASH setregid faked fix75 gid=",e);
+    id_log(32,"SKERNEL-CRASH setregid faked fix76 gid=",e);
     return 0;
 }
 int setreuid(unsigned r,unsigned e){
     if(r!=0xffffffffU)id_uid=(int)r;
     if(e!=0xffffffffU)id_euid=(int)e;
-    id_log(64,"SKERNEL-CRASH setreuid faked fix75 uid=",e);
+    id_log(64,"SKERNEL-CRASH setreuid faked fix76 uid=",e);
     return 0;
 }
 int setfsgid(unsigned g){
     int prev=id_egid<0?0:id_egid;
-    id_log(128,"SKERNEL-CRASH setfsgid faked fix75 gid=",g);
+    id_log(128,"SKERNEL-CRASH setfsgid faked fix76 gid=",g);
     return prev;
 }
 int setfsuid(unsigned u){
     int prev=id_euid<0?0:id_euid;
-    id_log(256,"SKERNEL-CRASH setfsuid faked fix75 uid=",u);
+    id_log(256,"SKERNEL-CRASH setfsuid faked fix76 uid=",u);
     return prev;
 }
 unsigned getuid(void){
@@ -408,13 +408,13 @@ int getresgid(unsigned *r,unsigned *e,unsigned *s){
 }
 int capset(void *hdr,void *data){
     (void)hdr;(void)data;
-    id_log(512,"SKERNEL-CRASH capset faked fix75 hdr=",
+    id_log(512,"SKERNEL-CRASH capset faked fix76 hdr=",
            (unsigned long)hdr);
     return 0;
 }
 int setrlimit(int resource,const void *rlim){
     (void)rlim;
-    id_log(1024,"SKERNEL-CRASH setrlimit faked fix75 resource=",
+    id_log(1024,"SKERNEL-CRASH setrlimit faked fix76 resource=",
            (unsigned long)resource);
     return 0;
 }
@@ -453,28 +453,28 @@ static void sched_log(unsigned bit,const char *what,long v){
 int set_sched_policy(int tid,int policy){
     (void)tid;
     sched_policy_val=policy;
-    sched_log(1,"SKERNEL-CRASH set_sched_policy faked fix75 policy=",
+    sched_log(1,"SKERNEL-CRASH set_sched_policy faked fix76 policy=",
               policy);
     return 0;
 }
 int get_sched_policy(int tid,int *policy){
     (void)tid;
     if(policy)*policy=sched_policy_val;
-    sched_log(2,"SKERNEL-CRASH get_sched_policy faked fix75 policy=",
+    sched_log(2,"SKERNEL-CRASH get_sched_policy faked fix76 policy=",
               sched_policy_val);
     return 0;
 }
 int set_cpuset_policy(int tid,int policy){
     (void)tid;
     cpuset_policy_val=policy;
-    sched_log(4,"SKERNEL-CRASH set_cpuset_policy faked fix75 policy=",
+    sched_log(4,"SKERNEL-CRASH set_cpuset_policy faked fix76 policy=",
               policy);
     return 0;
 }
 int get_cpuset_policy(int tid,int *policy){
     (void)tid;
     if(policy)*policy=cpuset_policy_val;
-    sched_log(8,"SKERNEL-CRASH get_cpuset_policy faked fix75 policy=",
+    sched_log(8,"SKERNEL-CRASH get_cpuset_policy faked fix76 policy=",
               cpuset_policy_val);
     return 0;
 }
@@ -484,5 +484,5 @@ __attribute__((constructor)) static void init(void){
     sigaction(SIGSEGV,&sa,0);
     sigaction(SIGBUS,&sa,0);
     sigaction(SIGABRT,&sa,0);
-    put("SKERNEL-CRASH handler installed fix75\n");
+    put("SKERNEL-CRASH handler installed fix76\n");
 }
