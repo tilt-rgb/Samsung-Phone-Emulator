@@ -122,3 +122,94 @@ app_process64 under qemu stops at /data/dalvik-cache creation
 (host /data), device provides it via p7-test mkdir.
 Rootfs marker `p7-fix3-namespaces-i18n`, tar 466 entries all
 with rootfs/ prefix (validated).
+
+## P7 fix4 (device fix3: dalvikvm exit=1 protected-region ENOMEM, app_process exit=134 no class name)
+Both causes proven by disassembly + reproduction, not guessed:
+
+1. dalvikvm exit=1: stderr ended with heap CMC + mark_compact
+   bump-pointer warning + `thread.cc:4637 Unable to create
+   protected region in stack for implicit overflow check.
+   Reason: Out of memory size: 4096`. libart disasm:
+   `Thread::InitStackHwm` uses `pthread_getattr_np` +
+   `pthread_attr_getstack`, stack_end = stack base;
+   `Thread::ProtectStack(bool)` does
+   `mprotect(stack_end - 4096, 4096, PROT_NONE)` and on failure
+   with bool=true logs that line and `exit(1)`s
+   (`InstallImplicitProtection`: first try non-fatal, Touch
+   recurse-down, second try fatal). Guest bionic
+   `pthread_getattr_np(main)` parses `/proc/self/maps` and
+   reports `stack_base = stack_VMA_end - RLIMIT_STACK`
+   (8MB in untrusted_app; RLIM_INFINITY -> 8MB). Supervisor
+   `build_stack` mmap'd exactly 8MB, so stack_base == mmap
+   base and the guard page below it was unmapped ->
+   mprotect ENOMEM -> exit(1) before any Java. CMC/uffd was a
+   red herring (`ro.dalvik.vm.enable_uffd_gc=true` in product
+   build.prop; qemu `-Xgc:CMC` still prints P7-HELLO/PASS).
+   Kernel-level repro: mmap(8MB) + mprotect(base-4096) with
+   base=end-RLIMIT -> ENOMEM at RLIMIT 8MB and 16MB; with
+   64KB guard below -> success. Fix in supervisor
+   `build_stack`: usable stack sized from RLIMIT_STACK
+   (clamped 8MB..64MB, setrlimit cap above that) plus a 64KB
+   guard margin mapped below it, sp at guard+stack_size, so
+   stack_base-4096 is always mapped. x86 supervisor regression:
+   guest mimicking bionic maps math + ART mprotect under the
+   supervisor (incl. execve re-entry) -> STACKGUARD PASS,
+   VMA 8MB+64KB, base=lo+64KB.
+2. app_process exit=134 `Error: no class name or --zygote
+   supplied.`: guest app_process64 disasm arg parsing: first
+   loop consumes VM options until first non-`-` (cmd-dir),
+   special-casing `-cp`/`-classpath` + value as option pair;
+   second loop after cmd-dir only recognizes `--zygote`,
+   `--start-system-server`, `--application`, `--nice-name=`;
+   any other `--*` breaks the loop with className empty ->
+   error + LOG_FATAL abort. `--abi-list=` is NOT a CLI option:
+   app_process synthesizes it from `ro.product.cpu.abilist64`
+   prop and addOption()s it. p7-test passed
+   `--abi-list=arm64-v8a` after cmd-dir (fix1 belt-and-
+   suspenders) -> className never set. Qemu repro (ANDROID_DATA
+   on host path so dalvik-cache mkdir works, LD_PRELOAD prop
+   shim answering abilist64=arm64-v8a, qemu-only, not shipped):
+   current invocation reproduces the exact device error;
+   without `--abi-list` it enters RuntimeInit.main, loads
+   framework.jar, registers JNI, reaches commonInit (then
+   fails in qemu only on missing build props in
+   Build.<clinit> / no /dev/binder; device supervisor provides
+   726 props + binder shim). Fix: drop `--abi-list=...` from
+   p7-test; `-classpath` before cmd-dir stays (proven consumed).
+Rootfs marker `p7-fix4-stackguard-noabilist`, tar 466 entries
+all with rootfs/ prefix (validated, no qemu shim/test files).
+DIAG P7-ERR capture unchanged; PASS still requires explicit
+P7-JAVA PASS. Not yet proven on device: dalvikvm past
+ProtectStack with real CMC/props, app_process RuntimeInit
+commonInit + Hello under supervisor props/binder, P7-RESULT
+PASS. That is exactly what the fix4 APK retest decides.
+
+## P7 fix5 (device fix4: same ProtectStack ENOMEM in both dalvikvm and app_process)
+Fix4 device photo (2026-12-19): rootfs-version=p7-fix4-stackguard-noabilist,
+app_process parser fixed (no more "no class name"), but dalvikvm exit=1 and
+app_process exit=1, both `thread.cc Unable to create protected region in
+stack for implicit overflow check. Reason: Out of memory size: 4096`.
+APK libskernel.so hash matched the fix4 build, so the guard was really
+shipped; the fix4 mechanism was wrong.
+
+Guest libc disassembly (`pthread_getattr_np`, apex-runtime libc.so):
+main-thread path calls getrlimit(RLIMIT_STACK) (infinity -> 8MB), opens
+`/proc/self/stat`, parses startstack (field 28) after the comm `)`, then
+scans `/proc/self/maps` for the VMA containing startstack and reports
+`stack_base = VMA_end - RLIMIT_STACK`, `stack_size = RLIMIT_STACK`.
+It never looks at the current SP. ART InitStackHwm sets
+`stack_begin = stack_base + guard_size + 4096` (main guard_size=0) and
+ProtectStack mprotects PROT_NONE at `stack_begin - 4096` = stack_base.
+Under skernel, /proc/self/stat was passthrough, so startstack was the
+HOST kernel main stack; bionic found the host [stack] VMA, whose current
+extent is far below RLIMIT_STACK, so stack_base landed unmapped and
+ProtectStack died ENOMEM regardless of the fake-stack guard.
+
+Fix5: build_stack records fake stack VMA base/top in the shared page on
+every guest exec (initial child + execve re-entry); supervisor serves
+fake /proc/self/stat and /proc/thread-self/stat from the real stat with
+comm = guest exe basename and startstack rewritten to the fake stack
+VMA end. Bionic then finds the fake stack VMA in the real maps and
+stack_base = fake_top - RLIMIT_STACK = fake_base + 64KB guard, mapped.
+Rootfs marker `p7-fix5-procstat-startstack`. Device retest decides
+P7-HELLO / P7-JAVA PASS / P7-RESULT PASS.

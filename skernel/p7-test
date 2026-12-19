@@ -2,7 +2,25 @@
 # P7: guest ART + app_process64 smallest proof.
 # fix1: app_process64 exited 0 silently on device because
 # ro.product.cpu.abilist64 was empty (supervisor now synthesizes
-# it like init; --abi-list below is belt-and-suspenders).
+# it like init; app_process turns that prop into --abi-list
+# internally -- passing it on the cmdline breaks parsing, fix4).
+# fix4/fix5: device fix3/fix4 dalvikvm+app_process exit=1 was
+# ART ProtectStack mprotect(stack_base, PROT_NONE) -> ENOMEM.
+# Bionic pthread_getattr_np(main) reads startstack from
+# /proc/self/stat (not the current SP), finds that maps VMA, and
+# reports stack_base = VMA end - RLIMIT_STACK. Fix4's 64KB guard
+# below the fake stack was not enough because stat still pointed
+# at the host kernel [stack]. Fix5 records the fake stack VMA in
+# the shared page and supervisor rewrites startstack in fake
+# /proc/self/stat to the fake stack end.
+# app_process exit=134 "no class name": --abi-list= after cmd-dir
+# is NOT a recognized app_process option in guest A14 (disasm:
+# second arg loop only knows --zygote/--start-system-server/
+# --application/--nice-name=; any other "--*" breaks the loop
+# with className empty -> LOG_FATAL). --abi-list is synthesized
+# internally from ro.product.cpu.abilist64 prop. Removed below;
+# -classpath <jar> before cmd-dir IS consumed as a VM option
+# pair (first loop special-cases -cp/-classpath).
 # fix3: device abort (dalvikvm exit=1, app_process exit=134)
 # with no guestlog in DIAG. Root causes reproduced under qemu:
 # ld.config had no com_android_art/i18n/runtime exported
@@ -33,7 +51,7 @@ cat /data/p7-dalvik.out
 head -n 25 /data/p7-dalvik.err | while IFS= read -r l; do echo "P7-ERR dalvikvm: $l"; done
 if [ -f /data/p7-hello.txt ]; then echo "P7 file:"; cat /data/p7-hello.txt; fi
 echo "P7-TRY app_process64"
-timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH -classpath /system/framework/skernel-hello.jar /system/bin --abi-list=arm64-v8a dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
+timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH -classpath /system/framework/skernel-hello.jar /system/bin dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
 echo "P7 app_process exit=$?"
 cat /data/p7-app.out
 head -n 25 /data/p7-app.err | while IFS= read -r l; do echo "P7-ERR app_process: $l"; done

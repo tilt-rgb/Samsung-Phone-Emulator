@@ -111,6 +111,8 @@ static int statx(int dirfd, const char *path, int flags, unsigned mask,
 struct shared_page {
     uint32_t magic;
     uint32_t exec_count;
+    uint64_t stack_top;  /* fake guest stack VMA end (handler updates) */
+    uint64_t stack_base; /* fake guest stack VMA start */
     char exe[256];  /* current guest exe path (handler updates) */
     char cwd[256];  /* current guest cwd (supervisor updates) */
 };
@@ -551,11 +553,50 @@ static uintptr_t build_stack(const struct loaded *prog,
                              const struct loaded *interp,
                              const char *execfn, char **argv, int argc,
                              char **envp, int envc, int *err) {
+    /* P7 fix4/fix5: guest bionic pthread_getattr_np(main) does
+     * NOT look at the current SP. It reads startstack (field 28)
+     * from /proc/self/stat, finds the /proc/self/maps VMA
+     * containing startstack, and reports stack_base = VMA end -
+     * RLIMIT_STACK (8MB in untrusted_app), stack_size =
+     * RLIMIT_STACK. ART InitStackHwm then sets stack_begin =
+     * stack_base + guard_size + 4096 (main guard_size=0) and
+     * ProtectStack mprotects PROT_NONE at stack_begin-4096, i.e.
+     * exactly stack_base, exit(1)ing on failure.
+     * Fix4 mapped a 64KB guard below an RLIMIT-sized fake stack,
+     * but the device still failed identically: /proc/self/stat
+     * still reported the HOST kernel main-stack startstack, so
+     * bionic found the host [stack] VMA (current extent far
+     * smaller than RLIMIT_STACK) and stack_base landed ~8MB
+     * below it, unmapped -> ENOMEM. Fix5 records the fake stack
+     * VMA in the shared page and the supervisor rewrites
+     * startstack in fake /proc/self/stat to the fake VMA end, so
+     * bionic finds the fake stack VMA and stack_base lands at
+     * guard offset inside it. Keep the guard margin and size
+     * the usable part from RLIMIT_STACK (clamped) so the base
+     * math lands inside the mapping for any host rlimit. */
     size_t stack_size = 8 * 1024 * 1024;
-    long mem = RS(__NR_mmap, 0, (long)stack_size, PROT_READ | PROT_WRITE,
+    {
+        struct { uint64_t cur, max; } rl;
+        if (RS(__NR_getrlimit, 3 /*RLIMIT_STACK*/, (long)&rl) == 0 &&
+            rl.cur != UINT64_MAX && rl.cur > stack_size) {
+            if (rl.cur > 64 * 1024 * 1024) {
+                /* Cap so bionic's base math matches the mapping. */
+                rl.cur = 64 * 1024 * 1024;
+                RS(__NR_setrlimit, 3 /*RLIMIT_STACK*/, (long)&rl);
+            }
+            stack_size = (size_t)((rl.cur + 4095) & ~4095ULL);
+        }
+    }
+    size_t guard = 64 * 1024;
+    long mem = RS(__NR_mmap, 0, (long)(stack_size + guard),
+                  PROT_READ | PROT_WRITE,
                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
     if (mem < 0 && mem > -4096) { *err = (int)mem; return 0; }
-    char *sp = (char *)mem + stack_size;
+    char *sp = (char *)mem + guard + stack_size;
+    if (g_shared && g_shared->magic == SHARED_MAGIC) {
+        g_shared->stack_base = (uint64_t)(uintptr_t)mem;
+        g_shared->stack_top = (uint64_t)(uintptr_t)sp;
+    }
     sp -= 16;
     long rfd = RS(__NR_openat, g_pre_filter ? AT_FDCWD : MAGIC_DIRFD,
                   (long)"/dev/urandom", O_RDONLY);
@@ -1620,6 +1661,7 @@ enum fd_kind { FDK_NORMAL, FDK_BINDER, FDK_SELINUX_ACCESS,
 struct tracee {
     pid_t pid;  /* tid */
     pid_t tgid;
+    uint64_t stack_top; /* fake guest stack VMA end, from shared page */
     char cwd[PATH_MAX];
     char exe[PATH_MAX];
     struct { int fd; int kind; int domain; int nonblock;
@@ -1707,6 +1749,7 @@ static struct tracee *get_tracee(pid_t pid) {
                 (ssize_t)sizeof(sp) && sp.magic == SHARED_MAGIC) {
             if (sp.cwd[0]) snprintf(t->cwd, sizeof(t->cwd), "%s", sp.cwd);
             if (sp.exe[0]) snprintf(t->exe, sizeof(t->exe), "%s", sp.exe);
+            t->stack_top = sp.stack_top;
         }
     }
     t->next = g_tracees;
@@ -1812,8 +1855,10 @@ static void tracee_sync_shared(struct tracee *t) {
     if (!g_shared) return;
     struct shared_page sp;
     if (child_read(t->pid, (uintptr_t)g_shared, &sp, sizeof(sp)) ==
-            (ssize_t)sizeof(sp) && sp.magic == SHARED_MAGIC && sp.exe[0])
-        snprintf(t->exe, sizeof(t->exe), "%s", sp.exe);
+            (ssize_t)sizeof(sp) && sp.magic == SHARED_MAGIC) {
+        if (sp.exe[0]) snprintf(t->exe, sizeof(t->exe), "%s", sp.exe);
+        if (sp.stack_top) t->stack_top = sp.stack_top;
+    }
 }
 static void tracee_push_cwd(struct tracee *t) {
     if (!g_shared) return;
@@ -1843,7 +1888,7 @@ static enum path_class classify(const char *guest) {
     if (!strcmp(guest, "/dev/kvm") || !strcmp(guest, "/dev/ashmem") ||
         !strncmp(guest, "/dev/binderfs", 13))
         return PC_BLOCKED; /* kvm/ashmem never in sandbox */
-    char buf[512];
+    char buf[4096];
     if (fake_file_content(guest, buf, sizeof(buf), NULL, NULL))
         return PC_FAKE_FILE;
     if (!strncmp(guest, "/proc/", 6) || !strcmp(guest, "/proc") ||
@@ -1991,6 +2036,73 @@ static const char *fake_file_content(const char *guest, char *buf, size_t cap,
         /* write-then-read query files: served as special fds in
          * handle_openat; content here only marks the class. */
         buf[0] = 0;
+        return buf;
+    }
+    if (!strcmp(guest, "/proc/self/stat") ||
+        !strcmp(guest, "/proc/thread-self/stat")) {
+        /* P7 fix5: bionic pthread_getattr_np(main) reads
+         * startstack (field 28) here, then finds the maps VMA
+         * containing it. The real file reports the host kernel
+         * main stack, not the supervisor's fake guest stack, so
+         * ART ProtectStack mprotected ~RLIMIT_STACK below the
+         * host [stack] VMA and died ENOMEM. Serve the real stat
+         * with comm = guest exe basename and startstack = fake
+         * stack VMA end (shared page, updated by build_stack on
+         * every guest exec). */
+        if (!t) { /* classify() probe */
+            snprintf(buf, cap, "0\n");
+            if (len_out) *len_out = strlen(buf);
+            return buf;
+        }
+        tracee_sync_shared(t);
+        char path[64], raw[4096];
+        snprintf(path, sizeof(path), "/proc/%d/stat", t->tgid);
+        int fd = open(path, O_RDONLY);
+        ssize_t n = fd >= 0 ? read(fd, raw, sizeof(raw) - 1) : -1;
+        if (fd >= 0) close(fd);
+        if (n <= 0) {
+            fprintf(stderr, "skernel: fake stat: read %s failed\n", path);
+            snprintf(buf, cap, "%d (guest) R 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "
+                     "0 0 1 0 0 0 0 0 0 0 0 %llu 0 0 0 0 0 0 0 0 0 0 0 "
+                     "0 0 0 0 0 0 0 0 0 0 0 0 0\n", t->tgid,
+                     (unsigned long long)t->stack_top);
+            if (len_out) *len_out = strlen(buf);
+            return buf;
+        }
+        raw[n] = 0;
+        char *rp = strrchr(raw, ')');
+        if (!rp || !t->stack_top) {
+            fprintf(stderr, "skernel: fake stat: rp=%p stack_top=%#llx\n",
+                    (void *)rp, (unsigned long long)t->stack_top);
+            snprintf(buf, cap, "%s", raw);
+            if (len_out) *len_out = strlen(buf);
+            return buf;
+        }
+        /* Tokens after ')': field 3 (state) is token 1, so
+         * startstack (field 28) is token 26. */
+        char *p = rp + 1, *tok_start = NULL, *tok_end = NULL;
+        for (int tok = 1; tok <= 26 && *p; tok++) {
+            while (*p == ' ') p++;
+            tok_start = p;
+            while (*p && *p != ' ' && *p != '\n') p++;
+            tok_end = p;
+        }
+        const char *base = strrchr(t->exe, '/');
+        base = base ? base + 1 : t->exe;
+        char comm[16];
+        snprintf(comm, sizeof(comm), "%.15s", base);
+        int w = snprintf(buf, cap, "%d (%s)%.*s%llu%s", t->tgid, comm,
+                         (int)(tok_start - (rp + 1)), rp + 1,
+                         (unsigned long long)t->stack_top, tok_end);
+        if (w < 0 || (size_t)w >= cap) {
+            fprintf(stderr, "skernel: fake stat: truncated w=%d cap=%zu\n",
+                    w, cap);
+            snprintf(buf, cap, "%s", raw);
+        } else {
+            fprintf(stderr, "skernel: fake stat tgid=%d startstack=%#llx\n",
+                    t->tgid, (unsigned long long)t->stack_top);
+        }
+        if (len_out) *len_out = strlen(buf);
         return buf;
     }
     if (!strcmp(guest, "/proc/cmdline")) {
@@ -6017,7 +6129,7 @@ static void handle_openat(int nfd, struct seccomp_notif *req,
         return;
     }
     if (pc == PC_FAKE_FILE) {
-        char buf[512];
+        char buf[4096];
         size_t len = 0;
         const char *content = fake_file_content(guest_abs, buf, sizeof(buf),
                                                 t, &len);
