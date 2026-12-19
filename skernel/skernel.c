@@ -3888,6 +3888,7 @@ static void binder_registry_txn(int nfd, struct bproc *from,
 #define VIRT_DISPLAY 4
 #define VIRT_HANDLE 5
 #define VIRT_DUMMY 6 /* generic ok-reply service (audio_policy) */
+#define VIRT_APEX 7 /* IApexService subset (fix84) */
 #define VIRT_SF_SET_TRANSACTION_STATE 1000 /* legacy tag, TBD exact */
 
 struct vsurf_slot {
@@ -3966,6 +3967,25 @@ static void virt_sf_init(void) {
     a->node = dummy->id;
     a->next = g_bservices;
     g_bservices = a;
+    /* fix84: PlatformCompat -> CompatConfig.create ->
+     * ApexManager.getActiveApexInfos -> waitForApexService()
+     * blocks forever on ServiceManager.waitForService(
+     * "apexservice") (no apexd guest; device log44 main thread
+     * stuck, stats gave up NULL). Supervisor answers IApexService
+     * getActivePackages/getAllPackages with the APEX dirs really
+     * present in rootfs (/apex/com.android.{art,i18n,runtime,
+     * tzdata}); running real apexd needs loop mounts + /data/apex
+     * state we do not have, and a guest Java stub process would
+     * need its own zygote-less app_process + registration race
+     * before system_server. Empty list would also unblock
+     * CompatConfig but lie about com.android.art etc. that PM
+     * later expects active. */
+    struct bnode *apex = virt_node_new(VIRT_APEX);
+    struct bservice *ax = calloc(1, sizeof(*ax));
+    snprintf(ax->name, sizeof(ax->name), "apexservice");
+    ax->node = apex->id;
+    ax->next = g_bservices;
+    g_bservices = ax;
     struct bservice *p = calloc(1, sizeof(*p));
     snprintf(p->name, sizeof(p->name), "skernel.producer");
     p->node = gbp->id;
@@ -4855,7 +4875,60 @@ static void binder_virt_txn(int nfd, struct bproc *from,
                 "android.gui.ISurfaceComposerClient" :
             node->virt == VIRT_GBP ?
                 "android.gui.IGraphicBufferProducer" :
+            node->virt == VIRT_APEX ? "android.apex.IApexService" :
                 "android.os.IBinder");
+    } else if (node->virt == VIRT_APEX) {
+        /* IApexService (framework.jar Stub$Proxy codes, fix84):
+         * getSessions=4, getActivePackages=7, getAllPackages=8,
+         * markBootCompleted=23, markStagedSessionReady=2,
+         * markStagedSessionSuccessful=3. Reply: exception i32,
+         * then createTypedArray shape (i32 count, per element
+         * i32 marker=1 + ApexInfo.readFromParcel fields: i32
+         * totalSize, String moduleName/modulePath/
+         * preinstalledModulePath, i64 versionCode, String
+         * versionName, i32 isFactory/isActive/hasClassPathJars/
+         * activeApexChanged). Other codes: exception-only ok
+         * reply (void methods; Parcel reads past end yield
+         * 0/null for the rest) + log. */
+        parcel_wr_i32(&w, 0); /* exception: none */
+        if (txn->code == 7 || txn->code == 8) {
+            static const struct { const char *name; int jars; }
+            apexes[] = {
+                { "com.android.art", 1 },
+                { "com.android.i18n", 1 },
+                { "com.android.runtime", 0 },
+                { "com.android.tzdata", 0 },
+            };
+            parcel_wr_i32(&w, 4);
+            for (int i = 0; i < 4; i++) {
+                char path[96];
+                snprintf(path, sizeof(path), "/apex/%s",
+                         apexes[i].name);
+                parcel_wr_i32(&w, 1); /* typed-object marker */
+                size_t start = w.size;
+                parcel_wr_i32(&w, 0); /* totalSize placeholder */
+                parcel_wr_string16(&w, apexes[i].name);
+                parcel_wr_string16(&w, path);
+                parcel_wr_string16(&w, path);
+                parcel_wr_i64(&w, 1); /* versionCode */
+                parcel_wr_string16(&w, "1");
+                parcel_wr_i32(&w, 1); /* isFactory */
+                parcel_wr_i32(&w, 1); /* isActive */
+                parcel_wr_i32(&w, apexes[i].jars);
+                parcel_wr_i32(&w, 0); /* activeApexChanged */
+                int32_t total = (int32_t)(w.size - start);
+                memcpy(w.data + start, &total, 4);
+            }
+            fprintf(stderr, "apex: get%sPackages fix84 -> 4 "
+                    "rootfs APEX\n",
+                    txn->code == 7 ? "Active" : "All");
+        } else if (txn->code == 4) {
+            parcel_wr_i32(&w, 0); /* getSessions: empty array */
+            fprintf(stderr, "apex: getSessions fix84 -> empty\n");
+        } else {
+            fprintf(stderr, "apex: IApexService code %u fix84 "
+                    "ok reply\n", txn->code);
+        }
     } else if (node->virt == VIRT_SF &&
                !strcmp(iface, "android.ui.ISurfaceComposer") &&
                txn->code == 8) {
@@ -5480,7 +5553,8 @@ static size_t binder_route_txn(int nfd, struct bproc *from, pid_t from_tid,
             if (!strcmp(nm, "SurfaceFlinger") ||
                 !strcmp(nm, "SurfaceFlingerAIDL") ||
                 !strcmp(nm, "skernel.producer") ||
-                !strcmp(nm, "media.audio_policy")) {
+                !strcmp(nm, "media.audio_policy") ||
+                !strcmp(nm, "apexservice")) {
                 binder_registry_txn(nfd, from, txn);
                 btxn_free(txn);
                 uint32_t br = BR_TRANSACTION_COMPLETE;
@@ -7248,7 +7322,7 @@ static int make_init_socket(const char *guest_path) {
     }
     close(s);
     fprintf(stderr,
-            "skernel: init socket %s fd=%d abstract=%s fix83 backlog=128\n",
+            "skernel: init socket %s fd=%d abstract=%s fix84 backlog=128\n",
             guest_path, hi, un.sun_path + 1);
     return hi;
 }
@@ -7402,7 +7476,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
     if (len < sizeof(sa_family_t) ||
         child_read(req->pid, req->data.args[1], &un, len) < 0) {
         fprintf(stderr,
-                "skernel: unix %s fix83 pid=%d sockaddr read failed "
+                "skernel: unix %s fix84 pid=%d sockaddr read failed "
                 "len=%zu -> ECONNREFUSED (not leaked to host)\n",
                 is_bind ? "bind" : "connect", req->pid, len);
         respond(nfd, req, 0, -ECONNREFUSED, 0);
@@ -7430,7 +7504,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
             if (g_unix_log_count < 10) {
                 g_unix_log_count++;
                 fprintf(stderr,
-                        "skernel: unix %s fix83 pid=%d abstract @%s "
+                        "skernel: unix %s fix84 pid=%d abstract @%s "
                         "-> host namespace (unknown name)\n",
                         is_bind ? "bind" : "connect", req->pid, name);
             }
@@ -7439,7 +7513,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
         }
         snprintf(guest_abs, sizeof(guest_abs), "/dev/socket/%s", name);
         fprintf(stderr,
-                "skernel: unix %s fix83 pid=%d abstract @%s "
+                "skernel: unix %s fix84 pid=%d abstract @%s "
                 "translated to %s\n",
                 is_bind ? "bind" : "connect", req->pid, name,
                 guest_abs);
@@ -7476,7 +7550,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
     int sfd = pidfd_getfd_from(t->tgid, (int)req->data.args[0]);
     if (sfd < 0) {
         fprintf(stderr,
-                "skernel: unix %s fix83 pid=%d %s pidfd_getfd "
+                "skernel: unix %s fix84 pid=%d %s pidfd_getfd "
                 "failed: %s\n",
                 is_bind ? "bind" : "connect", req->pid, guest_abs,
                 strerror(-sfd));
@@ -7498,10 +7572,10 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
         g_unix_log_count < 60) {
         g_unix_log_count++;
         fprintf(stderr,
-                "skernel: unix %s fix83 pid=%d %s -> abstract %s : %s%s\n",
+                "skernel: unix %s fix84 pid=%d %s -> abstract %s : %s%s\n",
                 is_bind ? "bind" : "connect", req->pid, guest_abs,
                 hun.sun_path + 1, r == 0 ? "ok" : strerror(e),
-                alias ? " (alias fix83)" : "");
+                alias ? " (alias fix84)" : "");
     }
     if (r == 0) respond(nfd, req, 0, 0, 0);
     else respond(nfd, req, 0, -e, 0);
@@ -8058,7 +8132,7 @@ static int supervise(int nfd, pid_t initial) {
             if (kind != FDK_BINDER) {
                 respond_continue(nfd, &req);
             } else if (req.data.args[1] > BINDER_MMAP_SIZE) {
-                fprintf(stderr, "skernel: binder mmap fix83 pid=%d "
+                fprintf(stderr, "skernel: binder mmap fix84 pid=%d "
                         "%llu bytes domain %d -> -EINVAL (over slot)\n",
                         req.pid,
                         (unsigned long long)req.data.args[1], domain);
@@ -8080,7 +8154,7 @@ static int supervise(int nfd, pid_t initial) {
                 static int binder_mmap_logged;
                 if (binder_mmap_logged < 20) {
                     binder_mmap_logged++;
-                    fprintf(stderr, "skernel: binder mmap fix83 "
+                    fprintf(stderr, "skernel: binder mmap fix84 "
                             "pid=%d domain %d %llu bytes -> slot "
                             "%#lx ok\n", req.pid, domain,
                             (unsigned long long)req.data.args[1],
@@ -8147,7 +8221,7 @@ static int supervise(int nfd, pid_t initial) {
                 peercred_logged = 1;
                 fprintf(stderr,
                         "skernel: getsockopt SO_PEERCRED faked "
-                        "fix83 pid=%d -> uid=1000\n", req.pid);
+                        "fix84 pid=%d -> uid=1000\n", req.pid);
             }
             child_write(req.pid, req.data.args[3], &cred,
                         sizeof(cred));
@@ -8160,7 +8234,7 @@ static int supervise(int nfd, pid_t initial) {
             if ((int)req.data.args[0] == g_zygote_sock_fd ||
                 (int)req.data.args[0] == g_usap_sock_fd)
                 fprintf(stderr,
-                        "skernel: accept fix83 pid=%d on init "
+                        "skernel: accept fix84 pid=%d on init "
                         "socket fd=%d\n",
                         req.pid, (int)req.data.args[0]);
             respond_continue(nfd, &req);
@@ -8642,7 +8716,7 @@ static void props_init(void) {
         }
         prop_set("ro.zygote", "zygote64", 1);
         fprintf(stderr,
-                "skernel: 64-only props fix83 ro.zygote=%s "
+                "skernel: 64-only props fix84 ro.zygote=%s "
                 "abilist=%s abilist32='%s'\n",
                 prop_get("ro.zygote"),
                 prop_get("ro.product.cpu.abilist"),

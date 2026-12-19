@@ -1579,3 +1579,54 @@ entries, placeholder + stored injection, zipalign,
 apksigner same cert, resources.arsc stored, tar listing
 inside final APK + extraction simulation ok). Own source
 only.
+
+## fix84: virtual apexservice (PlatformCompat waitForService)
+Device log fix83: Watchdog/UiThread passed, ReadingSystemConfig
+ok, then PlatformCompat main thread stuck in
+ServiceManager.waitForService("apexservice") ("Waited one second
+for apexservice" x19 until the 90s timeout, exit137; stats gave
+up NULL on a binder thread). Chain proven in guest dex:
+PlatformCompat.<init> -> CompatConfig.create ->
+ApexManager.getInstance().getActiveApexInfos() ->
+ApexManagerImpl.waitForApexService() =
+ServiceManager.waitForService("apexservice") +
+IApexService.Stub.asInterface, then
+IApexService.getActivePackages() (Stub$Proxy code 7;
+getAllPackages=8, getSessions=4, markBootCompleted=23).
+CompatConfig iterates ActiveApexInfo.apexDirectory
+(/apex/<moduleName>, derived in ActiveApexInfo(ApexInfo) ctor,
+not modulePath) + etc/compatconfig. No apexd guest exists.
+Options weighed: real apexd needs loop mounts + /data/apex state
+(not available, heavy); guest Java stub process needs a
+zygote-less app_process registering before system_server (race,
+extra moving part); preload/JNI interpose cannot fake a binder
+service lookup. Chosen: supervisor virtual service like
+SurfaceFlinger (VIRT_APEX), registered as "apexservice" in the
+supervisor registry and intercepted on get/checkService even if
+a real servicemanager claims handle 0. getActivePackages/
+getAllPackages reply exception=0 + typed array of the 4 APEX
+dirs really in rootfs (com.android.art/i18n hasClassPathJars=1,
+runtime/tzdata=0; modulePath=preinstalledModulePath=/apex/<name>,
+isFactory=isActive=1, versionCode=1) in exact
+ApexInfo.readFromParcel shape (i32 totalSize, 3 Strings, i64,
+String, 4xi32; per-element typed marker). Empty list would
+unblock CompatConfig but lie about com.android.art that
+PackageManager later expects active. getSessions -> empty
+array; other codes exception-only ok reply + log.
+Anticipation audit: Installer.connect() is non-blocking
+(getService("installd") + 1s retry on BackgroundThread; absent
+installd keeps the placeholder createAppData path, so faking
+installd now would remove that safety), stats absent is handled
+(NULL). Next likely walls: PackageManagerService scan /
+Installer latch on first real installd use, vold (mount),
+netd. The fix83 SIGSEGV (pc in anon .bss arena, lr memfd
+skernel-lib) did not kill the process (main kept waiting,
+exit137 timeout) -- secondary/unproven, watch next log.
+Marker p7-fix84-apexservice, log bump fix84. Supervisor clang
+aarch64-linux-musl sysroot static-pie 356064B, no glibc;
+preload clang -fno-builtin -mno-outline-atomics, memset byte
+loop no self-call, exports 39; hwui stub unchanged.
+Packaging as fix76-83 (tar rootfs/ prefix 949 entries,
+placeholder + stored injection, zipalign, apksigner same cert,
+resources.arsc stored, tar listing inside final APK +
+extraction simulation ok). Own source only.
