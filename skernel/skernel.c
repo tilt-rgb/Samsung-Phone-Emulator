@@ -4011,14 +4011,17 @@ static int g_sf_cb_valid;
 static void rd_callback_vector_skip(struct parcel_rd *r, pid_t from) {
     /* listeners: writeVectorSize count x { strongBinder;
      * writeParcelableVector callbackIds: count x writeParcelable
-     * CallbackId { marker, size, i64 id, i32 type } } */
+     * CallbackId { marker, i64 id, i32 type } }.
+     * P6 fix7: legacy Parcelable has NO size word (guest libgui
+     * CallbackId::writeToParcel writes id+type only; the size
+     * word exists only in AIDL-generated parcelables). Reading a
+     * size here shifted id/type and completed never matched. */
     int32_t count = parcel_rd_i32(r);
     for (int32_t i = 0; i < count && i < 1024; i++) {
         struct bnode *listener = rd_binder(r, from);
         int32_t n = parcel_rd_i32(r);
         for (int32_t j = 0; j < n && j < 1024; j++) {
             (void)parcel_rd_i32(r); /* parcelable marker */
-            (void)parcel_rd_i32(r); /* parcelable size */
             int64_t id = parcel_rd_i64(r);
             int32_t type = parcel_rd_i32(r);
             if (listener) {
@@ -4096,7 +4099,11 @@ static void sf_send_release(int nfd, struct bnode *listener,
     struct parcel_wr w = { 0 };
     sf_listener_token(&w);
     parcel_wr_i32(&w, 1); /* writeParcelable marker */
-    parcel_wr_i32(&w, 20); /* size: size word + id + frame */
+    /* P6 fix7: NO size word. Guest ReleaseCallbackId::
+     * readFromParcel reads bufferId+framenumber immediately;
+     * the old size=20 became bufferId low dword, so
+     * popReleaseBufferCallbackLocked never matched and BLAST
+     * stalled after 3 frames (triple buffering). */
     parcel_wr_i64(&w, (int64_t)buffer_id);
     parcel_wr_i64(&w, (int64_t)frame_number);
     parcel_wr_i32(&w, 4); /* Fence flattenedSize */
@@ -4104,6 +4111,11 @@ static void sf_send_release(int nfd, struct bnode *listener,
     parcel_wr_i32(&w, 0); /* hasFenceFd */
     parcel_wr_i32(&w, 0); /* transformHint */
     fprintf(g_log, "  sf: release bufferId=%llu frame=%llu -> "
+            "listener owner %d\n",
+            (unsigned long long)buffer_id,
+            (unsigned long long)frame_number,
+            listener ? listener->owner : -1);
+    fprintf(stderr, "sf: release bufferId=%llu frame=%llu -> "
             "listener owner %d\n",
             (unsigned long long)buffer_id,
             (unsigned long long)frame_number,
@@ -4129,14 +4141,15 @@ static void sf_send_transaction_completed(int nfd) {
     int64_t latch = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
     struct parcel_wr w = { 0 };
     sf_listener_token(&w);
+    /* P6 fix7: legacy Parcelables have no size words (guest
+     * ListenerStats/TransactionStats/CallbackId writeToParcel).
+     * The old 60/48/16 sizes were read as counts/ids, so
+     * onTransactionCompleted never fired the BLAST callback. */
     parcel_wr_i32(&w, 1); /* ListenerStats marker */
-    parcel_wr_i32(&w, 60); /* ListenerStats size */
     parcel_wr_i32(&w, 1); /* transactionStatsCount */
     parcel_wr_i32(&w, 1); /* TransactionStats marker */
-    parcel_wr_i32(&w, 48); /* TransactionStats size */
     parcel_wr_i32(&w, 1); /* callbackIdCount */
     parcel_wr_i32(&w, 1); /* CallbackId marker */
-    parcel_wr_i32(&w, 16); /* CallbackId size */
     parcel_wr_i64(&w, id);
     parcel_wr_i32(&w, type);
     parcel_wr_i64(&w, latch);
@@ -4145,10 +4158,13 @@ static void sf_send_transaction_completed(int nfd) {
     fprintf(g_log, "  sf: transactionCompleted callbackId=%lld "
             "type=%d -> listener owner %d\n",
             (long long)id, type, listener ? listener->owner : -1);
+    fprintf(stderr, "sf: transactionCompleted callbackId=%lld "
+            "type=%d -> listener owner %d\n",
+            (long long)id, type, listener ? listener->owner : -1);
     sf_send_listener_txn(nfd, listener, 1, &w);
 }
 
-/* BufferData parcelable (writeParcelable marker+size, then):
+/* BufferData parcelable (writeParcelable marker, NO size, then):
  * i32 flags, bool hasBuffer + GraphicBuffer flattenable,
  * bool hasFence + Fence flattenable, u64 frameNumber,
  * releaseBufferListener binder, releaseBufferEndpoint binder,
@@ -4157,8 +4173,7 @@ static void sf_send_transaction_completed(int nfd) {
  * guest libgui BufferData::writeToParcel shape (A14 Samsung). */
 static void sf_parse_buffer_data(int nfd, struct parcel_rd *r,
                                  struct bproc *from) {
-    (void)parcel_rd_i32(r); /* parcelable marker */
-    (void)parcel_rd_i32(r); /* parcelable size */
+    (void)parcel_rd_i32(r); /* parcelable marker (no size: fix7) */
     int32_t flags = parcel_rd_i32(r);
     int32_t has_buffer = parcel_rd_i32(r);
     struct sf_cached_buffer *cb = NULL;
@@ -4457,8 +4472,33 @@ static void sf_set_transaction_state(int nfd, struct parcel_rd *r,
         }
     }
     uint32_t seq_before = g_frame_seq;
-    rd_parcelable_skip(r); /* FrameTimelineInfo */
+    /* FrameTimelineInfo::writeToParcel is called directly and
+     * writes its own size word first (total incl. size word,
+     * 28B: size, vsyncId i64, inputEventId i32, i64, bool).
+     * P6 fix7: rd_parcelable_skip read size=28 as marker and
+     * vsyncId low as size, desyncing layers/layer_state
+     * (device: layerState start=84 then start=1112 xN). */
+    {
+        size_t ft_start = r->pos;
+        int32_t ft_size = parcel_rd_i32(r);
+        if (ft_size >= 4 && ft_size <= 256)
+            r->pos = ft_start + (size_t)ft_size;
+        else
+            rd_skip(r, 24);
+        if (r->pos > r->size) r->pos = r->size;
+        fprintf(g_log, "  sf: frameTimeline size=%d pos=%zu\n",
+                ft_size, r->pos);
+    }
     uint32_t layers = (uint32_t)parcel_rd_i32(r);
+    if (layers > 64) {
+        fprintf(g_log, "  sf: setTransactionState layers=%u "
+                "implausible, scan-only\n", layers);
+        fprintf(stderr, "sf: setTransactionState layers=%u "
+                "implausible, scan-only\n", layers);
+        sf_scan_gb01(nfd, r, from);
+        sf_send_transaction_completed(nfd);
+        return;
+    }
     fprintf(g_log, "  sf: setTransactionState layers=%u from %d\n",
             layers, from->tgid);
     fprintf(stderr, "sf: setTransactionState layers=%u from %d\n",

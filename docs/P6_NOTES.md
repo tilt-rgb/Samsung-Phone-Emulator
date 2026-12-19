@@ -282,3 +282,46 @@ Fix6:
 VM: SF-SYNTH PASS incl. new scan-fallback case (layers=0 +
 GB01 tail -> frame #2 presented, release received),
 FRAME-TEST PASS 90, BINDER_TEST PASSED. Not yet on device.
+
+## Fix7 (legacy Parcelable has NO size word; FrameTimelineInfo size)
+
+Device fix6 video: real SAMSUNG Galaxy logo presented via
+blast-scan, but only frame #3, static for 12s, P6A FAIL
+frames=3. Releases were sent for frames 1/2/3 to listener
+owner = bootanimation, yet BLAST never dequeued a 4th buffer
+(triple buffering exhausted).
+
+Root cause proved by guest libgui disassembly
+(BnTransactionCompletedListener::onTransact 0xe482c,
+ReleaseCallbackId/CallbackId/ListenerStats/TransactionStats/
+BufferData writeToParcel, BpSurfaceComposer::setTransactionState
+0xe0aa0, FrameTimelineInfo::writeToParcel 0x1299d0):
+
+- Legacy android::Parcelable writeParcelable = marker i32 1 +
+  payload. There is NO size word; sizes exist only in
+  AIDL-generated parcelables (DynamicDisplayInfo etc., fix3).
+  Supervisor invented sizes in four places, shifting every
+  following field:
+  - onReleaseBuffer: size=20 became bufferId low dword, so
+    popReleaseBufferCallbackLocked never matched.
+  - onTransactionCompleted: sizes 60/48/16 were read as
+    counts/ids, callback never fired.
+  - BufferData parse: size read consumed flags.
+  - CallbackId vector parse: size read shifted id/type.
+- FrameTimelineInfo::writeToParcel is called directly (not
+  writeParcelable) and writes its own size word first
+  (28B total: size, vsyncId i64, inputEventId i32, i64, bool).
+  rd_parcelable_skip read 28 as marker and vsyncId-low as
+  size, desyncing layers/layer_state (device layerState
+  start=84, then start=1112 repeated). Correct layer start
+  is 104 (token 72 + FrameTimeline 28 + layerCount 4).
+
+Fix7: remove all four invented sizes, skip FrameTimelineInfo
+by its size word, guard implausible layer counts (scan-only),
+mirror release/completed logs to stderr for DIAG.
+Rootfs `p6-bootanim-fix7-legacy-parcelable`.
+VM: SF-SYNTH PASS with real shapes (frameTimeline size=28
+pos=100, layerState start=104 layerId=7 what=0x200000
+bufferData=1, release bufferId/frame exact, completed
+callbackId=123 type=2, scan fallback frame #2),
+FRAME-TEST PASS 90, BINDER_TEST PASSED. Not yet on device.
