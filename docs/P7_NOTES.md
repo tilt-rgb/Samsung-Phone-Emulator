@@ -793,3 +793,20 @@ before /system/bin) and --socket-name=zygote, matching real
 init; -Xuse-stderr-logger/-Xusejit:false/-Xbootclasspath
 kept (skernel needs). Marker `p7-fix54-xzygote`, handler
 fix54. Own source only, no guest files in repo.
+
+## P7 fix55 guest fd allowlist
+Fix54 log: plain zygote Accepting command socket connections
+alive to timeout; zygote-ss forkSystemServer died JNI
+FatalError "(system_server) Not allowlisted (3):
+/data/data/dev.skernel.p4a/files/p7.log" in
+nativeForkSystemServer. Cause: supervisor --log FILE opened
+without CLOEXEC as fd 3, inherited by every guest descendant.
+Fix55: guest child closes all fds except stdio, seccomp ctrl
+socket (closed after go) and init sockets 190/191 before
+loading guest, logging "guest fd audit fix55 fd=N keep/close
+target" per fd; --log fopen gains CLOEXEC. Supervisor keeps
+its copies (log, props memfd, logdw/property listeners).
+Host VM test: audit showed fd3 p7.log close, props/listeners
+close, 190/191 keep, guest ran. Marker
+`p7-fix55-fdallowlist`, handler fix55. Own source only, no
+guest files in repo.

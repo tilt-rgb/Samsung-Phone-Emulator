@@ -34,6 +34,7 @@
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <dirent.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -7533,8 +7534,56 @@ static int install_filter(int ctrl_sock) {
     return fd;
 }
 
+/* fix55: guest must not inherit supervisor fds. Fix54 log:
+ * forkSystemServer died JNI FatalError "(system_server) Not
+ * allowlisted (3): /data/data/dev.skernel.p4a/files/p7.log" --
+ * the supervisor --log FILE (fopen, no CLOEXEC) was fd 3 in
+ * every guest descendant, and nativeForkSystemServer rejects
+ * open fds outside its allowlist (stdio + ANDROID_SOCKET_*).
+ * Close everything in the guest child except stdio, the
+ * seccomp control socket (closed after go) and the init
+ * sockets 190/191. Supervisor keeps its own copies. Guest
+ * descendants then only ever hold fds they opened themselves
+ * (binder eventfd, props memfd -- allowlisted/closed by
+ * zygote before the check, as fix54 got past them to fd 3).
+ * Audit line names every fd seen so one log settles it. */
+static void guest_close_extra_fds(int ctrl_sock) {
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return;
+    int dfd = dirfd(d);
+    int fds[256], n = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) && n < 256) {
+        if (de->d_name[0] == '.') continue;
+        fds[n++] = atoi(de->d_name);
+    }
+    /* audit before closing (readlink targets) */
+    for (int i = 0; i < n; i++) {
+        int fd = fds[i];
+        if (fd == dfd) continue;
+        char linkpath[64], target[PATH_MAX];
+        snprintf(linkpath, sizeof(linkpath), "/proc/self/fd/%d", fd);
+        ssize_t m = readlink(linkpath, target, sizeof(target) - 1);
+        if (m < 0) snprintf(target, sizeof(target), "?");
+        else target[m] = 0;
+        int keep = fd <= 2 || fd == ctrl_sock ||
+                   fd == g_zygote_sock_fd || fd == g_usap_sock_fd;
+        fprintf(stderr, "skernel: guest fd audit fix55 fd=%d %s %s\n",
+                fd, keep ? "keep" : "close", target);
+    }
+    closedir(d);
+    for (int i = 0; i < n; i++) {
+        int fd = fds[i];
+        if (fd <= 2 || fd == ctrl_sock || fd == dfd ||
+            fd == g_zygote_sock_fd || fd == g_usap_sock_fd)
+            continue;
+        close(fd);
+    }
+}
+
 static void child_run(int sock, const char *guest_prog, char **guest_argv,
                       int guest_argc) {
+    guest_close_extra_fds(sock);
     /* exec handler first: it must exist before any guest code runs */
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -8022,7 +8071,7 @@ int main(int argc, char **argv) {
     int i = 1;
     while (i < argc) {
         if (i + 1 < argc && !strcmp(argv[i], "--log")) {
-            g_log = fopen(argv[i + 1], "w");
+            g_log = fopen(argv[i + 1], "we"); /* CLOEXEC: fix55 */
             if (!g_log) die("open log");
             setvbuf(g_log, NULL, _IOLBF, 0);
             i += 2;
