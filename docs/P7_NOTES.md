@@ -290,3 +290,11 @@ guessing which class. Fix12 splits: (a) dalvikvm boot-only
 Hello (full BOOTCLASSPATH incl hello, no -cp); (b) app_process
 with known boot class com.android.internal.os.RuntimeInit;
 (c) app_process Hello. Marker `p7-fix12-diag-split`.
+
+## P7 fix13 (fix12 split results)
+Dalvikvm boot-only Hello exit=0 PASS: boot loader resolves
+Hello from bootclasspath jar. App_process RuntimeInit (known
+boot class) exit=137 NCDFE: app_process dispatch/options are
+the problem, not Hello. Fix13 tries app_process env-only (no
+-Xbootclasspath option) and -classpath pair, then previous.
+Marker `p7-fix13-app-options`.

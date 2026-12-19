@@ -94,6 +94,21 @@ timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilat
 echo "P7 app_process-runtimeinit exit=$?"
 cat /data/p7-ri.out
 tail -n 6 /data/p7-ri.err | while IFS= read -r l; do echo "P7-ERR app_process-ri: $l"; done
+# fix13: fix12 proved dalvikvm boot-only Hello PASS and
+# app_process RuntimeInit (known boot class) also NCDFE, so
+# app_process dispatch/options are the problem, not Hello.
+# Try (a) no -Xbootclasspath option, env only; (b) -classpath
+# pair (first loop special-cases it, per fix4 disasm).
+echo "P7-TRY app_process-env-only"
+timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation /system/bin dev.skernel.Hello >/data/p7-env.out 2>/data/p7-env.err
+echo "P7 app_process-env exit=$?"
+cat /data/p7-env.out
+tail -n 6 /data/p7-env.err | while IFS= read -r l; do echo "P7-ERR app_process-env: $l"; done
+echo "P7-TRY app_process-classpath"
+timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -classpath /system/framework/skernel-hello.jar /system/bin dev.skernel.Hello >/data/p7-cp.out 2>/data/p7-cp.err
+echo "P7 app_process-cp exit=$?"
+cat /data/p7-cp.out
+tail -n 6 /data/p7-cp.err | while IFS= read -r l; do echo "P7-ERR app_process-cp: $l"; done
 timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH /system/bin dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
 echo "P7 app_process exit=$?"
 cat /data/p7-app.out
