@@ -29,8 +29,19 @@ static long sys4(long n, long a, long b, long c, long d) {
                      "r"(x2), "r"(x3) : "memory");
     return x0;
 }
+static long sys5(long n, long a, long b, long c, long d, long e) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1),
+                     "r"(x2), "r"(x3), "r"(x4) : "memory");
+    return x0;
+}
 /* aarch64: write=64 read=63 openat=56 close=57 getpid=172
- * kill=129 exit_group=94 rt_sigaction=134 */
+ * kill=129 exit_group=94 rt_sigaction=134 prctl=167 */
 static unsigned slen(const char *s){unsigned n=0;while(s[n])n++;return n;}
 static void put(const char *s){sys3(64,2,(long)s,slen(s));}
 static void puthex(unsigned long v){
@@ -158,7 +169,7 @@ int sigaction(int sig,const void *act_,void *old_){
     struct bionic_sigaction *old=old_;
     if(sig==34){
         if(old)memset(old,0,sizeof(*old));
-        put("SKERNEL-CRASH sigaction(34) faked fix63\n");
+        put("SKERNEL-CRASH sigaction(34) faked fix64\n");
         return 0;
     }
     kv("SKERNEL-CRASH sigaction sig=",(unsigned long)sig);
@@ -189,31 +200,53 @@ static void putsafe(const char *s){put(s?s:"(null)");}
 int mount(const char *src,const char *tgt,const char *fstype,
           unsigned long flags,const void *data){
     (void)data;
-    put("SKERNEL-CRASH mount faked fix63 src=");putsafe(src);
+    put("SKERNEL-CRASH mount faked fix64 src=");putsafe(src);
     put(" tgt=");putsafe(tgt);
     put(" fstype=");putsafe(fstype);
     kv(" flags=",flags);
     return 0;
 }
 int umount2(const char *tgt,int flags){
-    put("SKERNEL-CRASH umount2 faked fix63 tgt=");putsafe(tgt);
+    put("SKERNEL-CRASH umount2 faked fix64 tgt=");putsafe(tgt);
     kv(" flags=",(unsigned long)(unsigned)flags);
     return 0;
 }
 int umount(const char *tgt){
-    put("SKERNEL-CRASH umount faked fix63 tgt=");putsafe(tgt);
+    put("SKERNEL-CRASH umount faked fix64 tgt=");putsafe(tgt);
     put("\n");
     return 0;
 }
 int setns(int fd,int nstype){
-    kv("SKERNEL-CRASH setns faked fix63 fd=",(unsigned long)fd);
+    kv("SKERNEL-CRASH setns faked fix64 fd=",(unsigned long)fd);
     kv("SKERNEL-CRASH setns nstype=",(unsigned long)nstype);
     return 0;
 }
 int chroot(const char *path){
-    put("SKERNEL-CRASH chroot faked fix63 path=");putsafe(path);
+    put("SKERNEL-CRASH chroot faked fix64 path=");putsafe(path);
     put("\n");
     return 0;
+}
+/* fix64: forkSystemServer child died prctl(PR_CAPBSET_DROP,0)
+ * EPERM (Zygote.cpp:706): app has no CAP_SETPCAP, so the real
+ * drop can never succeed. Guest SpecializeCommon loops
+ * PR_CAPBSET_READ(23)/PR_CAPBSET_DROP(24) and ends when READ
+ * fails, so READ stays real (passthrough below, incl. its
+ * -EINVAL past the last cap) and only DROP is faked. Bionic
+ * prctl is variadic; on aarch64 integer args arrive in
+ * x1..x4 either way, fixed signature is equivalent here.
+ * Supervisor fakes the same in handle_identity as defense
+ * for direct-syscall callers. */
+int prctl(int option,unsigned long a,unsigned long b,
+          unsigned long c,unsigned long d){
+    if(option==24/*PR_CAPBSET_DROP*/){
+        static int logged;
+        if(!logged){logged=1;
+            kv("SKERNEL-CRASH prctl CAPBSET_DROP faked fix64 cap=",a);}
+        return 0;
+    }
+    long r=sys5(167,option,(long)a,(long)b,(long)c,(long)d);
+    if(r<0&&r>-4096)return -1;
+    return (int)r;
 }
 __attribute__((constructor)) static void init(void){
     struct bionic_sigaction sa;memset(&sa,0,sizeof(sa));
@@ -221,5 +254,5 @@ __attribute__((constructor)) static void init(void){
     sigaction(SIGSEGV,&sa,0);
     sigaction(SIGBUS,&sa,0);
     sigaction(SIGABRT,&sa,0);
-    put("SKERNEL-CRASH handler installed fix63\n");
+    put("SKERNEL-CRASH handler installed fix64\n");
 }

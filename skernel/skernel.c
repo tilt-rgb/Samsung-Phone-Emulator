@@ -6721,6 +6721,34 @@ static int handle_identity(int nfd, struct seccomp_notif *req,
     case __NR_capset:
         respond(nfd, req, 0, 0, 0);
         return 1;
+    case __NR_prctl:
+        /* fix64: forkSystemServer child died
+         * prctl(PR_CAPBSET_DROP,0) EPERM (Zygote.cpp:706);
+         * app has no CAP_SETPCAP. Fake DROP only: guest
+         * SpecializeCommon loops CAPBSET_READ/DROP and ends
+         * when READ fails, so READ (and every other prctl:
+         * SET_NAME, SET_VMA, ...) must run for real via
+         * respond_continue in the caller. Preload interposer
+         * in crash_handler.c fakes the libc path; this is
+         * defense for direct-syscall callers. Log once. */
+        if (req->data.args[0] == PR_CAPBSET_DROP) {
+            static int logged;
+            if (!logged) {
+                logged = 1;
+                fprintf(stderr, "skernel: fake prctl CAPBSET_DROP "
+                        "cap=%llu pid=%d fix64\n",
+                        (unsigned long long)req->data.args[1],
+                        req->pid);
+                fprintf(g_log, "skernel: fake prctl CAPBSET_DROP "
+                        "cap=%llu pid=%d fix64\n",
+                        (unsigned long long)req->data.args[1],
+                        req->pid);
+                fflush(g_log);
+            }
+            respond(nfd, req, 0, 0, 0);
+            return 1;
+        }
+        return 0;
     case __NR_unshare:
         /* fix51: zygote nativeInitNativeState unshare(CLONE_NEWNS)
          * then mount MS_SLAVE; app domain cannot create namespaces

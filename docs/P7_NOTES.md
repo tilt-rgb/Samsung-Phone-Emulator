@@ -952,3 +952,25 @@ bits) answers S_IFCHR|0600 rdev 1:3 with log line
 /proc/self/fd pipe:[...]/anon_inode:[...] answers /dev/null
 (socket readlinks untouched, allowlist uses getsockname).
 Marker `p7-fix63-fifo`, handler fix63. Own source only.
+
+## P7 fix64 PR_CAPBSET_DROP fake (system_server specialization)
+Fix63 log: milestone, forkSystemServer really forked
+("Forked child process 12409", "System server process 12409
+has been created", parent Accepting command socket
+connections), child system_server died in
+nativeForkSystemServer: prctl(PR_CAPBSET_DROP, 0) EPERM
+(com_android_internal_os_Zygote.cpp:706). Cause proven:
+prctl untreated in supervisor, respond_continue ran it for
+real as untrusted_app without CAP_SETPCAP. Guest
+libandroid_runtime SpecializeCommon disasm: PR_SET_KEEPCAPS,
+capget, capset (already faked), then PR_CAPBSET_READ(23)/
+PR_CAPBSET_DROP(24) loop ending when READ fails, so READ
+must stay real. Fix64: preload interposer prctl() in
+crash_handler.c fakes DROP only (logs once "prctl
+CAPBSET_DROP faked fix64"), everything else raw syscall
+167 passthrough; supervisor handle_identity fakes DROP as
+defense for direct-syscall callers (logs once "fake prctl
+CAPBSET_DROP ... fix64"), other prctl returns 0 there so
+caller respond_continues it for real. p7-test P7-KEY grep
+fix63->fix64 + CAPBSET. Marker `p7-fix64-capbset`, handler
+fix64. Own source only, no guest files in repo.
