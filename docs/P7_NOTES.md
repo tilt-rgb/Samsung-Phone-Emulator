@@ -683,3 +683,17 @@ asm A* stubs returned 0. Fix47: dummy_obj now writes a
 no-op vtable and a large RefBase strong count (0x10000000).
 Marker `p7-fix47-refbase`, handler fix47. Rootfs contents
 only, no guest files in repo.
+
+## P7 fix48 hwui stub android.util.PathParser
+Fix47 log: preloadDrawables advanced past Paint.nInit and
+the RefBase dummy, died UnsatisfiedLinkError No
+implementation found for android.util.PathParser.
+nCreatePathDataFromString. Cause proven: real libhwui
+register_android_graphics_classes also registers classes
+outside android.graphics; strings audit of real libhwui
+shows only android/util/PathParser and android/util/Size
+(Size has no natives) outside graphics. Fix48: stub table
+regenerated from framework.jar native declarations including
+PathParser (9 methods, dummy RefBase-safe semantics);
+80 classes, 927 methods. Marker `p7-fix48-pathparser`,
+handler fix48. Rootfs contents only, no guest files in repo.

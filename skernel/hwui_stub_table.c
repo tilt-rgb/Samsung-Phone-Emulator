@@ -1077,6 +1077,17 @@ static const JNINativeMethod m_android_graphics_RecordingCanvas[] = {
     {"nGetMaximumTextureWidth", "()I", (void*)ret_zero},
     {"nResetDisplayListCanvas", "(JJII)V", (void*)ret_void},
 };
+static const JNINativeMethod m_android_util_PathParser[] = {
+    {"nCanMorph", "(JJ)Z", (void*)ret_true},
+    {"nCreateEmptyPathData", "()J", (void*)ret_dummy},
+    {"nCreatePathData", "(J)J", (void*)ret_dummy},
+    {"nCreatePathDataFromString", "(Ljava/lang/String;I)J", (void*)ret_dummy},
+    {"nCreatePathFromPathData", "(JJ)V", (void*)ret_void},
+    {"nFinalize", "(J)V", (void*)ret_void},
+    {"nInterpolatePathData", "(JJJF)Z", (void*)ret_true},
+    {"nParseStringForPath", "(JLjava/lang/String;I)V", (void*)ret_void},
+    {"nSetPathData", "(JJ)V", (void*)ret_void},
+};
 
 static const struct { const char* cls; const JNINativeMethod* m; int n; }
 graphics_classes[] = {
@@ -1159,9 +1170,10 @@ graphics_classes[] = {
     {"android/graphics/drawable/AnimatedImageDrawable", m_android_graphics_drawable_AnimatedImageDrawable, 15},
     {"android/graphics/drawable/AnimatedVectorDrawable", m_android_graphics_drawable_AnimatedVectorDrawable, 14},
     {"android/graphics/RecordingCanvas", m_android_graphics_RecordingCanvas, 12},
+    {"android/util/PathParser", m_android_util_PathParser, 9},
 };
-static const int graphics_classes_count = 79;
-static const int graphics_methods_count = 918;
+static const int graphics_classes_count = 80;
+static const int graphics_methods_count = 927;
 
 static const JNINativeMethod m_stats[] = {
     {"nAddToDump", "(JLjava/lang/String;)V", (void*)ret_void},

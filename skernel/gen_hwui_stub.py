@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate hwui_stub.c: dummy JNI registration for android.graphics.*.
+"""Generate hwui_stub.c: dummy JNI registration for android.graphics.* + android.util.PathParser.
 
 Input: text file, one native method per line:
   Landroid/graphics/Paint; nInit ()J

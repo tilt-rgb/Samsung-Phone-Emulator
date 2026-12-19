@@ -31,7 +31,7 @@ int register_android_graphics_classes(void* env) {
     }
     log_str("skernel-hwui: registered ");
     log_int(ok);
-    log_str(" graphics classes, ");
+    log_str(" classes, ");
     log_int(graphics_methods_count);
     log_str(" methods, skipped ");
     log_int(skipped);
