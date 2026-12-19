@@ -310,3 +310,8 @@ RuntimeInit.main, Shutting down VM. NCDFE may be inside
 RuntimeInit.main (preForkInit/commonInit dependencies).
 Fix15 runs RuntimeInit.main directly under dalvikvm boot-only.
 Marker `p7-fix15-dalvikvm-runtimeinit`.
+
+## P7 fix16 (fix15: dalvikvm RuntimeInit exit1, tail cut)
+KillApplicationHandler stack visible, head of err cut by
+tail -12. Fix16 captures head30+tail30 of dalvikvm-ri err.
+Marker `p7-fix16-ri-head`.
