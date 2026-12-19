@@ -697,3 +697,17 @@ regenerated from framework.jar native declarations including
 PathParser (9 methods, dummy RefBase-safe semantics);
 80 classes, 927 methods. Marker `p7-fix48-pathparser`,
 handler fix48. Rootfs contents only, no guest files in repo.
+
+## P7 fix49 libcompiler_rt at preloadSharedLibraries
+Fix48 log: preloadResources COMPLETE (64+41 resources),
+died preloadSharedLibraries dlopen libcompiler_rt.so not
+found. preloadSharedLibraries loads only "android" (already
+present, augmented stub) and, on 64-bit, "compiler_rt".
+Fix49: real guest system lib64/libcompiler_rt.so (56112B,
+SONAME present, NEEDED only liblog/libc/libm/libdl, all
+already in rootfs) added to system/lib64. Note:
+preloaded-classes still absent (17367 entries in guest);
+preloadClasses skips it gracefully, adding it risks
+timeout/many class-init walls, deferred deliberately.
+Marker `p7-fix49-compilerrt`, handler fix49. Rootfs
+contents only, no guest files in repo.

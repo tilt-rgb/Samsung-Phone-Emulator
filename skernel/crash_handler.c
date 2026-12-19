@@ -158,7 +158,7 @@ int sigaction(int sig,const void *act_,void *old_){
     struct bionic_sigaction *old=old_;
     if(sig==34){
         if(old)memset(old,0,sizeof(*old));
-        put("SKERNEL-CRASH sigaction(34) faked fix48\n");
+        put("SKERNEL-CRASH sigaction(34) faked fix49\n");
         return 0;
     }
     kv("SKERNEL-CRASH sigaction sig=",(unsigned long)sig);
@@ -183,5 +183,5 @@ __attribute__((constructor)) static void init(void){
     sigaction(SIGSEGV,&sa,0);
     sigaction(SIGBUS,&sa,0);
     sigaction(SIGABRT,&sa,0);
-    put("SKERNEL-CRASH handler installed fix48\n");
+    put("SKERNEL-CRASH handler installed fix49\n");
 }
