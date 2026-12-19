@@ -938,3 +938,17 @@ fallback answers /dev/null for closed fds and for record-less
 rootfs guest paths (not allowlisted either), with supervisor log
 lines readlink fd fix62 / close fd10 fix62 naming the record.
 Marker `p7-fix62-fdproc`, handler fix62. Own source only.
+
+## P7 fix63 FIFO fd in forkSystemServer scan
+Fix62 log: fd10 gone, zygote plain Accepting, zygote-ss
+forkSystemServer died "Unsupported st_mode for FD 49: FIFO".
+fd4 tombstone fstat already answers S_IFCHR (mode 020666,
+passed). fd49 is a live pipe with no fd record (pipe/pipe2 not
+recorded; likely Looper wake pipe). Fix63 supervisor: for
+app_process tracees, fstat on fd>2 that is FIFO or type-0
+anon_inode (eventfd/epoll/timerfd stat mode 0600, no type
+bits) answers S_IFCHR|0600 rdev 1:3 with log line
+"fstat fix63 pid= fd= mode= -> chr faked"; readlink
+/proc/self/fd pipe:[...]/anon_inode:[...] answers /dev/null
+(socket readlinks untouched, allowlist uses getsockname).
+Marker `p7-fix63-fifo`, handler fix63. Own source only.

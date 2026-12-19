@@ -6448,6 +6448,20 @@ static void handle_path_op(int nfd, struct seccomp_notif *req,
                         fprintf(g_log, "  readlink fd fix62 pid=%d "
                                 "fd=%d guest=%s -> /dev/null\n",
                                 t->tgid, fdnum, tgt + rl);
+                    } else if (!strncmp(tgt, "pipe:", 5) ||
+                             !strncmp(tgt, "anon_inode:", 11)) {
+                        /* fix63: forkSystemServer fd scan died
+                         * "Unsupported st_mode for FD 49: FIFO"
+                         * (a live pipe, e.g. Looper wake pipe, no
+                         * fd record). Its readlink pipe:[ino] is
+                         * not allowlisted either; answer /dev/null
+                         * like the tombstones. Socket readlinks are
+                         * left alone (allowlist uses getsockname). */
+                        snprintf(guest_tgt, sizeof(guest_tgt),
+                                 "/dev/null");
+                        fprintf(g_log, "  readlink fd fix63 pid=%d "
+                                "fd=%d %s -> /dev/null\n",
+                                t->tgid, fdnum, tgt);
                     } else if (tgt[0] == '/' &&
                              strncmp(tgt, "/dev/", 5) &&
                              strncmp(tgt, "/proc/", 6) &&
@@ -7645,7 +7659,26 @@ static int supervise(int nfd, pid_t initial) {
                 struct stat st;
                 int real_ok = sfd >= 0 && fstat(sfd, &st) == 0;
                 if (sfd >= 0) close(sfd);
-                if (real_ok) {
+                if (real_ok && (int)req.data.args[0] > 2 &&
+                    strstr(t->exe, "app_process") &&
+                    (S_ISFIFO(st.st_mode) ||
+                     (st.st_mode & S_IFMT) == 0)) {
+                    /* fix63: pipe reused a tombstoned/recorded fd
+                     * number; same FIFO scan death as below. */
+                    fprintf(stderr, "skernel: fstat fix63 pid=%d "
+                            "fd=%d record=%s mode=%o -> chr faked\n",
+                            req.pid, (int)req.data.args[0], fp,
+                            (unsigned)st.st_mode);
+                    st.st_mode = S_IFCHR | 0600;
+                    st.st_rdev = makedev(1, 3);
+                    st.st_uid = 0; st.st_gid = 0;
+                    st.st_size = 0; st.st_nlink = 1;
+                    if (child_write(req.pid, req.data.args[1], &st,
+                                    sizeof(st)) < 0)
+                        respond(nfd, &req, 0, -EFAULT, 0);
+                    else
+                        respond(nfd, &req, 0, 0, 0);
+                } else if (real_ok) {
                     respond_continue(nfd, &req);
                 } else {
                     char host[PATH_MAX];
@@ -7671,6 +7704,43 @@ static int supervise(int nfd, pid_t initial) {
                         respond(nfd, &req, 0, -EFAULT, 0);
                     else
                         respond(nfd, &req, 0, 0, 0);
+                }
+            } else if ((int)req.data.args[0] > 2 &&
+                       strstr(t->exe, "app_process")) {
+                /* fix63: forkSystemServer FileDescriptorInfo scan
+                 * died "Unsupported st_mode for FD 49: FIFO": a
+                 * live pipe with no fd record (pipe/pipe2 are not
+                 * recorded; likely a Looper wake pipe). Tombstone
+                 * fstat already answers S_IFCHR (mode 020666 in
+                 * fix62 log, fd4 passed). For app_process only,
+                 * answer FIFO and type-0 anon_inode fds
+                 * (eventfd/epoll/timerfd stat as mode 0600 with
+                 * no type bits) as char devices, matching the
+                 * /dev/null readlink answer above, and log the
+                 * fd identity. Other modes continue untouched;
+                 * stdio pipes exempt (fd<=2, scan passed them). */
+                int sfd = pidfd_getfd_from(t->tgid,
+                                           (int)req.data.args[0]);
+                struct stat st;
+                int real_ok = sfd >= 0 && fstat(sfd, &st) == 0;
+                if (sfd >= 0) close(sfd);
+                if (real_ok && (S_ISFIFO(st.st_mode) ||
+                                (st.st_mode & S_IFMT) == 0)) {
+                    fprintf(stderr, "skernel: fstat fix63 pid=%d "
+                            "fd=%d mode=%o -> chr faked\n", req.pid,
+                            (int)req.data.args[0],
+                            (unsigned)st.st_mode);
+                    st.st_mode = S_IFCHR | 0600;
+                    st.st_rdev = makedev(1, 3);
+                    st.st_uid = 0; st.st_gid = 0;
+                    st.st_size = 0; st.st_nlink = 1;
+                    if (child_write(req.pid, req.data.args[1], &st,
+                                    sizeof(st)) < 0)
+                        respond(nfd, &req, 0, -EFAULT, 0);
+                    else
+                        respond(nfd, &req, 0, 0, 0);
+                } else {
+                    respond_continue(nfd, &req);
                 }
             } else {
                 respond_continue(nfd, &req);
