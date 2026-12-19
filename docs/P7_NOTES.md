@@ -273,3 +273,13 @@ came from CLASSPATH env. Fix10 drops `-classpath <jar>` (and
 the silent -verbose:class); CLASSPATH env already carries the
 hello jar, bootclasspath env/option keep it too, dex stored.
 Rootfs marker `p7-fix10-no-classpath-option`.
+
+## P7 fix11 (device fix10: still NCDFE, new dex loader line)
+Fix10 log adds: `dex_file_loader.cc:431] Can't mmap dex file
+/system/framework/skernel-hello.jar!classes.dex directly;
+please zipalign to 4 bytes. Falling back to extracting file.`
+Hello jar is opened (boot + classpath) but dex offset 41 is
+not 4-aligned, so ART falls back to extraction, which
+apparently does not yield a boot-classloader class here.
+Fix11 zipaligns skernel-hello.jar to 4 bytes so the stored
+dex mmaps directly. Rootfs marker `p7-fix11-hello-zipalign4`.
