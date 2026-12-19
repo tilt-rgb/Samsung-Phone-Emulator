@@ -1510,3 +1510,38 @@ musl 353504B, no glibc. Packaging as fix76-80 (tar rootfs/
 prefix 932 entries, placeholder + stored injection,
 zipalign/apksigner same cert, extraction simulation ok).
 Own source only.
+
+## fix82: systemserverclasspath service jars (ArtModule NCDFE)
+Device log fix81: Typeface passed (96 fonts, packed styles
+correct), InitBeforeStartServices complete,
+startBootstrapServices began, first service
+ArtModuleServiceInitializer died in 2ms NCDFE boot class
+loader ("Failure starting system services"). Dex scan proved
+Lcom/android/server/art/ArtModuleServiceInitializer; is
+defined only in /apex/com.android.art/javalib/service-art.jar
+(already in rootfs, MD5 = ART APEX payload copy) which was
+not in the hand-built BOOTCLASSPATH. Audit of next bootstrap
+services (SystemServer, pm/Installer, PackageManagerService,
+DisplayManagerService, PowerManagerService,
+ActivityTaskManagerService$Lifecycle) found one more missing
+ref: Lcom/android/permission/persistence/
+RuntimePermissionsPersistence; defined in service-permission.jar
+(permission APEX systemserverclasspath fragment). Anticipation
+(named, grounded in guest APEX etc/classpaths/
+systemserverclasspath.pb fragments): extracted all 17
+service-*.jar systemserverclasspath jars from guest APEX
+payloads (art, permission, statsd, connectivity, wifi,
+bluetooth, appsearch, scheduling, configinfrastructure,
+devicelock, healthfitness, media-s, adservices, sdksandbox,
+ondevicepersonalization, rkp, lifeguard; 9.8MB total) into
+rootfs system/framework + BOOTCLASSPATH, mirroring the real
+systemserver classloader contents so bootstrap does not cost
+one round per jar. Marker p7-fix82-servicejars, log bump
+fix82. Preload clang -fno-builtin -mno-outline-atomics,
+memset byte loop no self-call, exports identical (31);
+hwui stub exports identical (35), SONAME, no undefined;
+supervisor musl 353504B, no glibc. Packaging as fix76-81
+(tar rootfs/ prefix 949 entries, placeholder + stored
+injection, zipalign/apksigner same cert, tar listing inside
+final APK + extraction simulation ok). Own source only;
+no guest jars in repo.
