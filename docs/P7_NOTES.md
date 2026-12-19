@@ -385,3 +385,9 @@ after SemAffinity). -Xint zygote exited 1 silently, empty
 stderr. Fix27 captures exits immediately, tries app_process
 Hello -Xint, zygote -Xint with/without --start-system-server,
 merged output with byte counts. Marker `p7-fix27-xint-app`.
+
+## P7 fix28 -Xusejit:false
+Fix27: all -Xint attempts exit=1 bytes=0 (libart string:
+"-Xusejit:true and -Xint cannot be specified together";
+guest props likely set usejit). Fix28 uses -Xusejit:false.
+Marker `p7-fix28-nojit`.
