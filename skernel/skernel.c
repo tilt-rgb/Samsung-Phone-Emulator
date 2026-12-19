@@ -6326,6 +6326,38 @@ static void handle_openat(int nfd, struct seccomp_notif *req,
                   dirfd == MAGIC_DIRFD ? NULL : guest_abs);
 }
 
+/* fix65: guest rootfs has no init-created skeleton (/mnt/user,
+ * /data/user, ...), so fs_prepare_dir("/mnt/user/0") in the
+ * forkSystemServer child died mkdir ENOENT (Zygote.cpp:811,
+ * MountEmulatedStorage). Create missing parent dirs of a host
+ * path, but only inside g_rootfs, then let mkdirat retry. This
+ * covers the whole fs_prepare_dir class (/mnt/pass_through/0,
+ * /data/user/0, /data/system, ...) without seeding every dir. */
+static void mkdir_parents_fix65(const char *host, const char *guest_abs) {
+    size_t rl = strlen(g_rootfs);
+    if (!rl || strncmp(host, g_rootfs, rl) || host[rl] != '/') return;
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s", host);
+    int made = 0;
+    for (char *p = tmp + rl + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(tmp, 0755) == 0) made = 1;
+        *p = '/';
+    }
+    if (made) {
+        static int logged;
+        if (!logged) {
+            logged = 1;
+            fprintf(stderr, "skernel: mkdir parents fix65 guest=%s\n",
+                    guest_abs);
+        }
+        fprintf(g_log, "  mkdir parents fix65 guest=%s host=%s\n",
+                guest_abs, host);
+        fflush(g_log);
+    }
+}
+
 static void handle_path_op(int nfd, struct seccomp_notif *req,
                            struct tracee *t) {
     int nr = req->data.nr;
@@ -6569,7 +6601,16 @@ static void handle_path_op(int nfd, struct seccomp_notif *req,
             else val = n;
         }
     } else if (nr == __NR_mkdirat) {
-        if (mkdir(host, (mode_t)req->data.args[2]) < 0) err = -errno;
+        if (mkdir(host, (mode_t)req->data.args[2]) < 0) {
+            err = -errno;
+            if (err == -ENOENT) {
+                mkdir_parents_fix65(host, guest_abs);
+                if (mkdir(host, (mode_t)req->data.args[2]) == 0)
+                    err = 0;
+                else
+                    err = -errno;
+            }
+        }
     } else if (nr == __NR_unlinkat) {
         int flags = (int)req->data.args[2];
         int r = (flags & AT_REMOVEDIR) ? rmdir(host) : unlink(host);

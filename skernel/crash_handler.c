@@ -169,7 +169,7 @@ int sigaction(int sig,const void *act_,void *old_){
     struct bionic_sigaction *old=old_;
     if(sig==34){
         if(old)memset(old,0,sizeof(*old));
-        put("SKERNEL-CRASH sigaction(34) faked fix64\n");
+        put("SKERNEL-CRASH sigaction(34) faked fix65\n");
         return 0;
     }
     kv("SKERNEL-CRASH sigaction sig=",(unsigned long)sig);
@@ -200,33 +200,33 @@ static void putsafe(const char *s){put(s?s:"(null)");}
 int mount(const char *src,const char *tgt,const char *fstype,
           unsigned long flags,const void *data){
     (void)data;
-    put("SKERNEL-CRASH mount faked fix64 src=");putsafe(src);
+    put("SKERNEL-CRASH mount faked fix65 src=");putsafe(src);
     put(" tgt=");putsafe(tgt);
     put(" fstype=");putsafe(fstype);
     kv(" flags=",flags);
     return 0;
 }
 int umount2(const char *tgt,int flags){
-    put("SKERNEL-CRASH umount2 faked fix64 tgt=");putsafe(tgt);
+    put("SKERNEL-CRASH umount2 faked fix65 tgt=");putsafe(tgt);
     kv(" flags=",(unsigned long)(unsigned)flags);
     return 0;
 }
 int umount(const char *tgt){
-    put("SKERNEL-CRASH umount faked fix64 tgt=");putsafe(tgt);
+    put("SKERNEL-CRASH umount faked fix65 tgt=");putsafe(tgt);
     put("\n");
     return 0;
 }
 int setns(int fd,int nstype){
-    kv("SKERNEL-CRASH setns faked fix64 fd=",(unsigned long)fd);
+    kv("SKERNEL-CRASH setns faked fix65 fd=",(unsigned long)fd);
     kv("SKERNEL-CRASH setns nstype=",(unsigned long)nstype);
     return 0;
 }
 int chroot(const char *path){
-    put("SKERNEL-CRASH chroot faked fix64 path=");putsafe(path);
+    put("SKERNEL-CRASH chroot faked fix65 path=");putsafe(path);
     put("\n");
     return 0;
 }
-/* fix64: forkSystemServer child died prctl(PR_CAPBSET_DROP,0)
+/* fix65: forkSystemServer child died prctl(PR_CAPBSET_DROP,0)
  * EPERM (Zygote.cpp:706): app has no CAP_SETPCAP, so the real
  * drop can never succeed. Guest SpecializeCommon loops
  * PR_CAPBSET_READ(23)/PR_CAPBSET_DROP(24) and ends when READ
@@ -241,7 +241,7 @@ int prctl(int option,unsigned long a,unsigned long b,
     if(option==24/*PR_CAPBSET_DROP*/){
         static int logged;
         if(!logged){logged=1;
-            kv("SKERNEL-CRASH prctl CAPBSET_DROP faked fix64 cap=",a);}
+            kv("SKERNEL-CRASH prctl CAPBSET_DROP faked fix65 cap=",a);}
         return 0;
     }
     long r=sys5(167,option,(long)a,(long)b,(long)c,(long)d);
@@ -254,5 +254,5 @@ __attribute__((constructor)) static void init(void){
     sigaction(SIGSEGV,&sa,0);
     sigaction(SIGBUS,&sa,0);
     sigaction(SIGABRT,&sa,0);
-    put("SKERNEL-CRASH handler installed fix64\n");
+    put("SKERNEL-CRASH handler installed fix65\n");
 }

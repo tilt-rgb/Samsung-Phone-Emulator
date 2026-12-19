@@ -974,3 +974,24 @@ CAPBSET_DROP ... fix64"), other prctl returns 0 there so
 caller respond_continues it for real. p7-test P7-KEY grep
 fix63->fix64 + CAPBSET. Marker `p7-fix64-capbset`, handler
 fix64. Own source only, no guest files in repo.
+
+## P7 fix65 mkdir parents (fs_prepare_dir /mnt/user/0)
+Fix64 log: CAPBSET fake worked ("prctl CAPBSET_DROP faked
+fix64 cap=0", no FatalError), forkSystemServer forked again
+(child 20951, parent Accepting), child died in
+MountEmulatedStorage: fs_prepare_dir("/mnt/user/0", 0711,
+AID_SHELL, AID_EVERYBODY) mkdir ENOENT (Zygote.cpp:811) --
+guest rootfs has no init-created skeleton (/mnt missing).
+Disasm libandroid_runtime: PrepareDir /mnt/user/%d, then
+BindMount /mnt/user/0 -> /storage (mount already faked fix52;
+mode3 PrepareDir /mnt/pass_through/%d 0710 root:media_rw),
+fchownat already faked-if-exists, fchmodat real on app-owned
+dir, setgroups/setresuid/setresgid/capset already faked in
+handle_identity. Fix65 supervisor: mkdirat ENOENT creates
+missing parent dirs inside g_rootfs and retries (log once
+"mkdir parents fix65"), covering the whole fs_prepare_dir
+class (/data/user/0, /data/system, ...); rootfs also seeds
+mnt/{user,pass_through,installer,androidwritable},
+storage/emulated, data/{user,user_de,system,misc}. p7-test
+P7-KEY grep fix65|CAPBSET|fs_prepare|mkdir parents. Marker
+`p7-fix65-mkdirparents`, handler fix65. Own source only.
