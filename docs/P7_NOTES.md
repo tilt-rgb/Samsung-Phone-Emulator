@@ -57,3 +57,24 @@ nativebridge + P7 markers (first filter included, fix5 lesson).
 ## Next after P7
 Zygote socket/fork specialization, then system_server subset
 (services.jar), then One UI Home.
+
+## P7 fix1 (device retest 2026-12-18: app_process exit=0, no hello)
+Root cause: `app_process64` does `property_get(
+"ro.product.cpu.abilist64")` and returns 0 silently (log only)
+when empty, before opening any jar. Guest build.prop only has
+`ro.<partition>.product.cpu.abilist*`; real init synthesizes the
+canonical `ro.product.cpu.abilist*`, supervisor did not.
+Reproduced under qemu (no props): silent exit 0, no jar opens,
+no mkdir; without ANDROID_DATA it aborts with a message instead.
+Fix: supervisor `props_init` synthesizes abilist/abilist32/
+abilist64 from `ro.<src>.product.cpu.*` (odm,vendor,product,
+system_ext,system) and logs `skernel: abilist64=...`; logdw
+mirror now includes AndroidRuntime/dalvikvm/nativeloader/
+nativebridge/app_process/abilist at INFO. `p7-test` echoes
+`P7 abilist64=$(getprop ...)`, passes explicit
+`-Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH
+-classpath hello.jar` java options before cmd-dir and
+`--abi-list=arm64-v8a` after it, exports DEX2OATBOOTCLASSPATH.
+DIAG guest quota 10 -> 18, guestPat also matches P7 / abilist64=.
+Rootfs marker `p7-fix1-abilist`. VM validation: x86 supervisor
+against fix1 rootfs props prints `abilist64=arm64-v8a`, 726 props.

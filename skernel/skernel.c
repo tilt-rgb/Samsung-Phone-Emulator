@@ -6594,7 +6594,18 @@ static void logdw_sink_drain(void) {
               * INFO under BootAnimation; invisible in photo. */
              strcasestr(tagbuf, "BootAnimation") ||
              strcasestr(msgbuf, "BootAnimation") ||
-             strcasestr(msgbuf, "bootanim")));
+             strcasestr(msgbuf, "bootanim") ||
+             /* P7: ART/app_process state at INFO under these tags;
+              * abilist failure was log-only and invisible. */
+             strcasestr(tagbuf, "AndroidRuntime") ||
+             strcasestr(tagbuf, "dalvikvm") ||
+             strcasestr(tagbuf, "nativeloader") ||
+             strcasestr(tagbuf, "nativebridge") ||
+             strcasestr(tagbuf, "app_process") ||
+             strcasestr(msgbuf, "abilist") ||
+             strcasestr(msgbuf, "RuntimeInit") ||
+             strcasestr(msgbuf, "class not found") ||
+             strcasestr(msgbuf, "Unable to determine ABI")));
         if (prio >= 5 || hal_log)
             fprintf(stderr, "guestlog %s/%.*s (%d): %.*s\n", pname,
                     (int)taglen, tag, pid, (int)msglen, msg);
@@ -7559,6 +7570,31 @@ static void props_init(void) {
             const char *v = prop_get(key);
             if (v && *v) { prop_set(canon, v, 1); break; }
         }
+    }
+    /* P7: app_process64 property_get("ro.product.cpu.abilist64")
+     * and returns 0 silently (log only) when empty -- on device
+     * P7 app_process exit=0 with no hello and no jars opened.
+     * build.prop only carries ro.<partition>.product.cpu.abilist*
+     * (ro.system./ro.vendor./ro.odm.); real init synthesizes the
+     * canonical ro.product.cpu.abilist* from those. Do the same. */
+    {
+        const char *abi_fields[] = { "abilist", "abilist32",
+                                     "abilist64" };
+        for (size_t fi = 0; fi < 3; fi++) {
+            char canon[128];
+            snprintf(canon, sizeof(canon), "ro.product.cpu.%s",
+                     abi_fields[fi]);
+            if (prop_get(canon)) continue;
+            for (size_t si = 0; si < sizeof(srcs)/sizeof(srcs[0]); si++) {
+                char key[128];
+                snprintf(key, sizeof(key), "ro.%s.product.cpu.%s",
+                         srcs[si], abi_fields[fi]);
+                const char *v = prop_get(key);
+                if (v && *v) { prop_set(canon, v, 1); break; }
+            }
+        }
+        fprintf(stderr, "skernel: abilist64=%s\n",
+                prop_get("ro.product.cpu.abilist64") ?: "(null)");
     }
     if (!prop_get("ro.build.fingerprint")) {
         const char *v = prop_get("ro.system.build.fingerprint");
