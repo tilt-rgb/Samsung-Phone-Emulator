@@ -2754,10 +2754,29 @@ static struct bnode *bnode_by_id(uint64_t id) {
 }
 static struct bnode *bnode_get(pid_t owner, int domain, uint64_t ptr,
                                uint64_t cookie, uint32_t flags) {
-    for (struct bnode *n = g_bnodes; n; n = n->next)
-        if (n->owner == owner && n->domain == domain && n->ptr == ptr &&
-            n->alive)
+    for (struct bnode *n = g_bnodes; n; n = n->next) {
+        if (n->owner != owner || n->domain != domain || n->ptr != ptr ||
+            !n->alive)
+            continue;
+        if (n->cookie == cookie)
             return n;
+        /* fix85: ptr is the IBinder weakrefs address. Matching on
+         * ptr alone resurrects a stale node when the allocator
+         * reuses that address for a new binder object after the
+         * old one died (nodes here only die with their owner):
+         * AMS getService("platform_compat") got the node back as
+         * BINDER_TYPE_BINDER with the OLD cookie, whose vtable
+         * word was zeroed -> Parcel::unflattenBinder SIGSEGV at
+         * [cookie_vtable-24] (fault -24, libbinder+0x7dbb0).
+         * A different cookie is a different object: fall through
+         * and create a fresh node; old handles keep the old id. */
+        fprintf(stderr, "binder: node ptr reuse fix85 owner=%d "
+                "domain=%d ptr=%#llx old_cookie=%#llx "
+                "new_cookie=%#llx old_node=%lld\n",
+                owner, domain, (unsigned long long)ptr,
+                (unsigned long long)n->cookie,
+                (unsigned long long)cookie, (long long)n->id);
+    }
     struct bnode *n = calloc(1, sizeof(*n));
     n->id = g_next_node_id++;
     n->owner = owner;
@@ -3202,6 +3221,11 @@ static void binder_transform_parcel(int nfd, struct bwaiter *w,
                 continue;
             }
             if (node->owner == to->tgid) {
+                fprintf(stderr, "binder: handle back to owner fix85 "
+                        "node=%lld owner=%d ptr=%#llx cookie=%#llx\n",
+                        (long long)node->id, node->owner,
+                        (unsigned long long)node->ptr,
+                        (unsigned long long)node->cookie);
                 /* sending a handle back to its owner: becomes the
                  * local binder object again */
                 o->type = type == BINDER_TYPE_HANDLE ? BINDER_TYPE_BINDER
@@ -3608,6 +3632,13 @@ static void binder_registry_txn(int nfd, struct bproc *from,
         fprintf(g_log, "  binder: %sService(%s) -> %s\n",
                 txn->code == 1 ? "get" : "check", name,
                 node ? "found" : "null");
+        if (node)
+            fprintf(stderr, "binder: %sService(%s) fix85 node=%lld "
+                    "owner=%d ptr=%#llx cookie=%#llx\n",
+                    txn->code == 1 ? "get" : "check", name,
+                    (long long)node->id, node->owner,
+                    (unsigned long long)node->ptr,
+                    (unsigned long long)node->cookie);
         parcel_wr_binder(&w, node, from);
     } else if (txn->code == 3) {
         /* addService(String, IBinder, boolean, int) -> void */
@@ -3638,6 +3669,11 @@ static void binder_registry_txn(int nfd, struct bproc *from,
             s->node = node->id;
             fprintf(g_log, "  binder: addService(%s) owner %d\n", name,
                     node->owner);
+            fprintf(stderr, "binder: addService(%s) fix85 node=%lld "
+                    "owner=%d ptr=%#llx cookie=%#llx\n", name,
+                    (long long)node->id, node->owner,
+                    (unsigned long long)node->ptr,
+                    (unsigned long long)node->cookie);
             /* notify IServiceCallback registrants: onRegistration
              * (code 1, oneway) */
             for (struct bcallback *cb = g_bcallbacks; cb; cb = cb->next) {
@@ -4919,14 +4955,14 @@ static void binder_virt_txn(int nfd, struct bproc *from,
                 int32_t total = (int32_t)(w.size - start);
                 memcpy(w.data + start, &total, 4);
             }
-            fprintf(stderr, "apex: get%sPackages fix84 -> 4 "
+            fprintf(stderr, "apex: get%sPackages fix85 -> 4 "
                     "rootfs APEX\n",
                     txn->code == 7 ? "Active" : "All");
         } else if (txn->code == 4) {
             parcel_wr_i32(&w, 0); /* getSessions: empty array */
-            fprintf(stderr, "apex: getSessions fix84 -> empty\n");
+            fprintf(stderr, "apex: getSessions fix85 -> empty\n");
         } else {
-            fprintf(stderr, "apex: IApexService code %u fix84 "
+            fprintf(stderr, "apex: IApexService code %u fix85 "
                     "ok reply\n", txn->code);
         }
     } else if (node->virt == VIRT_SF &&
@@ -7322,7 +7358,7 @@ static int make_init_socket(const char *guest_path) {
     }
     close(s);
     fprintf(stderr,
-            "skernel: init socket %s fd=%d abstract=%s fix84 backlog=128\n",
+            "skernel: init socket %s fd=%d abstract=%s fix85 backlog=128\n",
             guest_path, hi, un.sun_path + 1);
     return hi;
 }
@@ -7476,7 +7512,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
     if (len < sizeof(sa_family_t) ||
         child_read(req->pid, req->data.args[1], &un, len) < 0) {
         fprintf(stderr,
-                "skernel: unix %s fix84 pid=%d sockaddr read failed "
+                "skernel: unix %s fix85 pid=%d sockaddr read failed "
                 "len=%zu -> ECONNREFUSED (not leaked to host)\n",
                 is_bind ? "bind" : "connect", req->pid, len);
         respond(nfd, req, 0, -ECONNREFUSED, 0);
@@ -7504,7 +7540,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
             if (g_unix_log_count < 10) {
                 g_unix_log_count++;
                 fprintf(stderr,
-                        "skernel: unix %s fix84 pid=%d abstract @%s "
+                        "skernel: unix %s fix85 pid=%d abstract @%s "
                         "-> host namespace (unknown name)\n",
                         is_bind ? "bind" : "connect", req->pid, name);
             }
@@ -7513,7 +7549,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
         }
         snprintf(guest_abs, sizeof(guest_abs), "/dev/socket/%s", name);
         fprintf(stderr,
-                "skernel: unix %s fix84 pid=%d abstract @%s "
+                "skernel: unix %s fix85 pid=%d abstract @%s "
                 "translated to %s\n",
                 is_bind ? "bind" : "connect", req->pid, name,
                 guest_abs);
@@ -7550,7 +7586,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
     int sfd = pidfd_getfd_from(t->tgid, (int)req->data.args[0]);
     if (sfd < 0) {
         fprintf(stderr,
-                "skernel: unix %s fix84 pid=%d %s pidfd_getfd "
+                "skernel: unix %s fix85 pid=%d %s pidfd_getfd "
                 "failed: %s\n",
                 is_bind ? "bind" : "connect", req->pid, guest_abs,
                 strerror(-sfd));
@@ -7572,10 +7608,10 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
         g_unix_log_count < 60) {
         g_unix_log_count++;
         fprintf(stderr,
-                "skernel: unix %s fix84 pid=%d %s -> abstract %s : %s%s\n",
+                "skernel: unix %s fix85 pid=%d %s -> abstract %s : %s%s\n",
                 is_bind ? "bind" : "connect", req->pid, guest_abs,
                 hun.sun_path + 1, r == 0 ? "ok" : strerror(e),
-                alias ? " (alias fix84)" : "");
+                alias ? " (alias fix85)" : "");
     }
     if (r == 0) respond(nfd, req, 0, 0, 0);
     else respond(nfd, req, 0, -e, 0);
@@ -8132,7 +8168,7 @@ static int supervise(int nfd, pid_t initial) {
             if (kind != FDK_BINDER) {
                 respond_continue(nfd, &req);
             } else if (req.data.args[1] > BINDER_MMAP_SIZE) {
-                fprintf(stderr, "skernel: binder mmap fix84 pid=%d "
+                fprintf(stderr, "skernel: binder mmap fix85 pid=%d "
                         "%llu bytes domain %d -> -EINVAL (over slot)\n",
                         req.pid,
                         (unsigned long long)req.data.args[1], domain);
@@ -8154,7 +8190,7 @@ static int supervise(int nfd, pid_t initial) {
                 static int binder_mmap_logged;
                 if (binder_mmap_logged < 20) {
                     binder_mmap_logged++;
-                    fprintf(stderr, "skernel: binder mmap fix84 "
+                    fprintf(stderr, "skernel: binder mmap fix85 "
                             "pid=%d domain %d %llu bytes -> slot "
                             "%#lx ok\n", req.pid, domain,
                             (unsigned long long)req.data.args[1],
@@ -8221,7 +8257,7 @@ static int supervise(int nfd, pid_t initial) {
                 peercred_logged = 1;
                 fprintf(stderr,
                         "skernel: getsockopt SO_PEERCRED faked "
-                        "fix84 pid=%d -> uid=1000\n", req.pid);
+                        "fix85 pid=%d -> uid=1000\n", req.pid);
             }
             child_write(req.pid, req.data.args[3], &cred,
                         sizeof(cred));
@@ -8234,7 +8270,7 @@ static int supervise(int nfd, pid_t initial) {
             if ((int)req.data.args[0] == g_zygote_sock_fd ||
                 (int)req.data.args[0] == g_usap_sock_fd)
                 fprintf(stderr,
-                        "skernel: accept fix84 pid=%d on init "
+                        "skernel: accept fix85 pid=%d on init "
                         "socket fd=%d\n",
                         req.pid, (int)req.data.args[0]);
             respond_continue(nfd, &req);
@@ -8716,7 +8752,7 @@ static void props_init(void) {
         }
         prop_set("ro.zygote", "zygote64", 1);
         fprintf(stderr,
-                "skernel: 64-only props fix84 ro.zygote=%s "
+                "skernel: 64-only props fix85 ro.zygote=%s "
                 "abilist=%s abilist32='%s'\n",
                 prop_get("ro.zygote"),
                 prop_get("ro.product.cpu.abilist"),

@@ -1630,3 +1630,36 @@ Packaging as fix76-83 (tar rootfs/ prefix 949 entries,
 placeholder + stored injection, zipalign, apksigner same cert,
 resources.arsc stored, tar listing inside final APK +
 extraction simulation ok). Own source only.
+
+## fix85: binder node identity is ptr+cookie (AMS platform_compat)
+Device log fix84: PlatformCompat passed (virtual apex ok),
+FileIntegrity/Installer/DeviceIdentifiers/UriGrants/PowerStats/
+IStats/Memtrack/AccessChecking started, StartActivityManager
+(ATMS + AMS Lifecycle), "ActivityManager Memory class: 256",
+then SIGSEGV main thread fault=-24 pc-off=0x1ebb0 lr=pc-0x3c in
+/memfd:skernel-lib. Map exec segment offset 0x5f000 size 0x65000
+identifies guest libbinder.so uniquely in rootfs; file offset
+0x7dbb0 is Parcel::unflattenBinder+0xc8: flat_binder_object type
+BINDER (0x73622a85), cookie=[obj+16], ldur x8,[vtable-24] with
+vtable word *cookie==0. AMS ctor (services.jar dex) first binder
+read after Memory class is ServiceManager.getService(
+"platform_compat") cast to local PlatformCompat (registered by
+SystemServer.startBootstrapServices via addService). So the
+supervisor returned the local binder with a stale cookie:
+bnode_get matched nodes on (owner,domain,ptr) only, ptr being
+the IBinder weakrefs address; nodes only die with their owner,
+so allocator reuse of a dead binder's weakrefs address for a new
+object resurrected the old node/cookie (freed, vtable zeroed).
+Fix: bnode_get matches ptr+cookie; ptr match with different
+cookie logs "node ptr reuse fix85" and creates a fresh node (old
+handles keep old id). Diagnostics: registry add/getService and
+HANDLE->BINDER back-to-owner conversions log node/owner/ptr/
+cookie to stderr. Same class covers later own-service lookups
+(PackageManagerService platform_compat cast, publishBinderService
++ getService pairs in Power/Display bootstrap). Marker
+p7-fix85-nodecookie, log bump fix85. Supervisor musl static-pie
+354528B no glibc; preload clang -fno-builtin -mno-outline-atomics,
+memset byte loop no self-call, 39 exports. Packaging as fix76-84
+(tar rootfs/ prefix 949 entries, placeholder + stored injection,
+zipalign ok, v2/v3 same cert, resources.arsc stored, tar listing
+inside final APK + extraction simulation ok). Own source only.
