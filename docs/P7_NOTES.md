@@ -373,3 +373,7 @@ Marker `p7-fix24-zygote`.
 Fix24 zygote abort: ART plugin libadbconnection.so not
 found. Fix25 adds empty stub .so to rootfs system/lib64.
 Marker `p7-fix25-adbconn`.
+
+## P7 fix26 zygote interpreter only
+Fix25 plugin stub accepted, same SIGSEGV after SemAffinity.
+Fix26 zygote with -Xint (no JIT). Marker `p7-fix26-xint`.
