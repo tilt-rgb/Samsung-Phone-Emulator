@@ -512,3 +512,31 @@ script prints P7-TEST DONE itself, probe timeout 15->5s, stage
 runProcess 120->75s, frame poller state + frame.bin reset before
 P5/P6 and frames counted stage-locally. Marker
 `p7-fix38-streamline`, handler fix38.
+
+## P7 fix39 statsd symbol / shadow libs
+Fix38 log: run completes P7-TEST DONE. dalvikvm exit0;
+app-crash exit124 TIMEOUT but stderr shows P7-HELLO/P7-JAVA
+PASS then "Shutting down VM" hangs (shutdown, not main;
+zygote path priority). zygote/zygote-ss exit0, die
+UnsatisfiedLinkError cannot locate write_buffer_to_statsd
+referenced by libstats_jni at StatsLog.<clinit>
+ZygoteInit:1030. Cause proven: symbol exported by APEX
+os.statsd libstatssocket.so (212936B); rootfs already had
+older 67928B libstatssocket.so without it, so fix37
+DT_NEEDED closure skipped it (name present = assumed ok).
+Audit of all undefined symbols of the 157 fix37 libs vs
+rootfs exports found same shadowing pattern: rootfs copies
+were VNDK/stub versions (libjnigraphics/libandroid/
+libtinyalsa 3664B stubs; libinput/libaudioclient/libmedia/
+libsensor/libusbhost/libhwui/libstatspull small old copies)
+lacking symbols the added libs need. Fix39 replaces with
+real system/APEX copies: libstatssocket+libstatspull
+(APEX statsd), libaudioclient, libinput, libmedia,
+libsensor, libtinyalsa, libusbhost, libjnigraphics,
+libandroid, libhwui (13MB, needed for One UI anyway),
+plus DT_NEEDED closure additions (libxml2, libnblog,
+libaudiomanager, libmedia_omx, libskcodec, etc).
+Re-audit: remaining unresolved only libc string/scudo
+symbols (audit parse artifact, IFUNC type column shift).
+Rootfs contents only, no guest files in repo.
+Marker `p7-fix39-statsd`, handler fix39.
