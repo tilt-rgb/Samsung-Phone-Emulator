@@ -377,3 +377,11 @@ Marker `p7-fix25-adbconn`.
 ## P7 fix26 zygote interpreter only
 Fix25 plugin stub accepted, same SIGSEGV after SemAffinity.
 Fix26 zygote with -Xint (no JIT). Marker `p7-fix26-xint`.
+
+## P7 fix27 -Xint app_process + exit capture fix
+Fix26 log: final app_process exit echo was bogus (script
+echoed $? after zygote attempt; app_process still SIGSEGV
+after SemAffinity). -Xint zygote exited 1 silently, empty
+stderr. Fix27 captures exits immediately, tries app_process
+Hello -Xint, zygote -Xint with/without --start-system-server,
+merged output with byte counts. Marker `p7-fix27-xint-app`.
