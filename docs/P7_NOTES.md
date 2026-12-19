@@ -838,3 +838,24 @@ path before/after close, fstat closed recorded fd ok,
 getsockname fd190 -> /dev/socket/zygote. Marker
 `p7-fix56-fdstat`, handler fix56. Own source only, no guest
 files in repo.
+
+## P7 fix57 fd records cleared on close, getsockname length
+Fix56 log: fstat fix56 fd4 record=
+/system/lib64/libartpalette-system.so real=failed faked, then
+Not allowlisted (4) that path; getsockname rewrite had trailing
+garbage ("/dev/socket/zygote<junk>") and Unable to fetch socket
+persisted. Causes proven in code: close handler only forgot
+non-NORMAL records, memfd-delivered libs are FDK_NORMAL, so
+their records went stale after close; abstract socket names are
+not NUL-terminated and snprintf %s read past ulen. Fix57:
+close forgets every record kind; close_range handler forgets
+range (except CLOSE_RANGE_CLOEXEC); dup/dup3 intercepted for
+NORMAL too (record copied, dup3 overwrite drops stale target;
+install_fd_into now sets SECCOMP_ADDFD_FLAG_SETFD, dup3 to a
+chosen fd failed EINVAL before); record_fd_kind clears sibling
+duplicates; getsockname/getpeername bound abstract name by
+ulen. Host VM synthetic x86 guest (not device proof): readlink
+/proc/self/fd/3 guest path, gone after close, getsockname fd190
+len=21 path=/dev/socket/zygote exact, dup/dup3=42/close_range
+ok. Marker `p7-fix57-fdrecords`, handler fix57. Own source
+only, no guest files in repo.

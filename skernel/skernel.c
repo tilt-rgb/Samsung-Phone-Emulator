@@ -1757,16 +1757,13 @@ static struct tracee *get_tracee(pid_t pid) {
     g_tracees = t;
     return t;
 }
+static void tracee_forget_fd(struct tracee *t, int fd);
 static void tracee_record_fd_kind(struct tracee *t, int fd,
                                   const char *guest, int kind, int domain) {
-    for (int i = 0; i < t->nfds; i++)
-        if (t->fds[i].fd == fd) {
-            snprintf(t->fds[i].path, PATH_MAX, "%s", guest);
-            t->fds[i].kind = kind;
-            t->fds[i].domain = domain;
-            t->fds[i].selinux_resp[0] = 0;
-            return;
-        }
+    /* fix57: threads share the fd table but records are per-tid;
+     * a stale sibling record for the same fd number (closed and
+     * reused) must not shadow the new one in fd_path searches. */
+    tracee_forget_fd(t, fd);
     if (t->nfds < MAX_TRACEE_FDS) {
         t->fds[t->nfds].fd = fd;
         t->fds[t->nfds].kind = kind;
@@ -1847,6 +1844,19 @@ static void tracee_forget_fd(struct tracee *t, int fd) {
         if (s->tgid != t->tgid) continue;
         for (int i = 0; i < s->nfds; i++)
             if (s->fds[i].fd == fd) {
+                s->fds[i] = s->fds[--s->nfds];
+                i--;
+            }
+    }
+}
+/* fix57: close_range(first,last) forgets every record in range. */
+static void tracee_forget_fd_range(struct tracee *t, unsigned first,
+                                   unsigned last) {
+    for (struct tracee *s = g_tracees; s; s = s->next) {
+        if (s->tgid != t->tgid) continue;
+        for (int i = 0; i < s->nfds; i++)
+            if ((unsigned)s->fds[i].fd >= first &&
+                (unsigned)s->fds[i].fd <= last) {
                 s->fds[i] = s->fds[--s->nfds];
                 i--;
             }
@@ -2226,7 +2236,9 @@ static int install_fd_into(int nfd, struct seccomp_notif *req, int srcfd,
     struct seccomp_notif_addfd addfd;
     memset(&addfd, 0, sizeof(addfd));
     addfd.id = req->id;
-    addfd.flags = 0;
+    /* fix57: specifying newfd requires SECCOMP_ADDFD_FLAG_SETFD,
+     * else dup3 to a chosen fd fails (host test dup3(1,42)=-1). */
+    addfd.flags = newfd ? 1 /* SECCOMP_ADDFD_FLAG_SETFD */ : 0;
     addfd.srcfd = srcfd;
     addfd.newfd = newfd;
     addfd.newfd_flags = cloexec ? O_CLOEXEC : 0;
@@ -6294,7 +6306,7 @@ static void handle_path_op(int nfd, struct seccomp_notif *req,
                 size_t cap = req->data.args[3];
                 size_t n = strlen(fp);
                 if (n > cap) n = cap;
-                fprintf(stderr, "skernel: readlink fd fix56 pid=%d "
+                fprintf(stderr, "skernel: readlink fd fix57 pid=%d "
                         "fd=%d -> %s\n", req->pid, fdnum, fp);
                 if (child_write(req->pid, req->data.args[2], fp, n) < 0)
                     respond(nfd, req, 0, -EFAULT, 0);
@@ -7305,9 +7317,26 @@ static int supervise(int nfd, pid_t initial) {
                  * for the same domain is still open. */
                 if (remaining <= 1)
                     binder_proc_died(nfd, t->tgid);
-            } else if (kind != FDK_NORMAL) {
+            } else {
+                /* fix57: forget NORMAL records too. Memfd-delivered
+                 * libs are FDK_NORMAL; keeping their record after
+                 * close made fstat/readlink fake a stale guest
+                 * path (libartpalette-system.so on fd 4) that
+                 * nativeForkSystemServer's allowlist rejected. */
                 tracee_forget_fd(t, (int)req.data.args[0]);
             }
+            respond_continue(nfd, &req);
+        }
+        else if (nr == 436 /* close_range */) {
+            /* fix57: no handler before, records went stale.
+             * CLOSE_RANGE_CLOEXEC(4) only sets cloexec, no close. */
+            unsigned first = (unsigned)req.data.args[0];
+            unsigned last = (unsigned)req.data.args[1];
+            unsigned flags = (unsigned)req.data.args[2];
+            fprintf(stderr, "skernel: close_range fix57 pid=%d "
+                    "%u-%u flags=%u\n", req.pid, first, last, flags);
+            if (!(flags & 4))
+                tracee_forget_fd_range(t, first, last);
             respond_continue(nfd, &req);
         }
         else if (nr == __NR_dup || nr == __NR_dup3 ||
@@ -7316,17 +7345,24 @@ static int supervise(int nfd, pid_t initial) {
                    req.data.args[1] == 1030 /*F_DUPFD_CLOEXEC*/))) {
             int domain = 0;
             int kind = tracee_fd_kind(t, (int)req.data.args[0], &domain);
-            if (kind == FDK_NORMAL) {
+            if (nr == __NR_fcntl) {
+                /* F_DUPFD min-fd result unknown to us; close now
+                 * clears records, so no stale target can linger. */
                 respond_continue(nfd, &req);
+            } else if (nr == __NR_dup3 &&
+                       req.data.args[0] == req.data.args[1]) {
+                respond(nfd, &req, (int)req.data.args[0], 0, 0);
             } else {
+                /* fix57: dup/dup3 of NORMAL fds too, so the new
+                 * fd gets the source record and a dup3 overwrite
+                 * drops the target's stale record. */
                 int sfd = pidfd_getfd_from(t->tgid, (int)req.data.args[0]);
                 if (sfd < 0) {
                     respond(nfd, &req, 0, sfd, 0);
                 } else {
                     int newfd = nr == __NR_dup3 ? (int)req.data.args[1] : 0;
                     int cloexec = nr == __NR_dup3
-                        ? !!(req.data.args[2] & O_CLOEXEC)
-                        : req.data.args[1] == 1030;
+                        ? !!(req.data.args[2] & O_CLOEXEC) : 0;
                     int gfd = install_fd_into(nfd, &req, sfd, newfd,
                                               cloexec);
                     close(sfd);
@@ -7334,8 +7370,10 @@ static int supervise(int nfd, pid_t initial) {
                     else {
                         const char *fp = tracee_fd_path(
                             t, (int)req.data.args[0]);
-                        tracee_record_fd_kind(t, gfd, fp ? fp : "",
-                                              kind, domain);
+                        if (fp && fp[0])
+                            tracee_record_fd_kind(t, gfd, fp,
+                                                  kind, domain);
+                        else tracee_forget_fd(t, gfd);
                         respond(nfd, &req, gfd, 0, 0);
                     }
                 }
@@ -7455,7 +7493,7 @@ static int supervise(int nfd, pid_t initial) {
                         st.st_uid = 0; st.st_gid = 0;
                         st.st_size = 0; st.st_nlink = 1;
                     }
-                    fprintf(stderr, "skernel: fstat fix56 pid=%d "
+                    fprintf(stderr, "skernel: fstat fix57 pid=%d "
                             "fd=%d record=%s real=failed mode=%o "
                             "faked\n", req.pid,
                             (int)req.data.args[0], fp,
@@ -7489,7 +7527,18 @@ static int supervise(int nfd, pid_t initial) {
                      ? getsockname(sfd, (struct sockaddr *)&un, &ulen)
                      : getpeername(sfd, (struct sockaddr *)&un, &ulen)) == 0 &&
                 un.sun_family == AF_UNIX && un.sun_path[0] == 0) {
-                const char *nm = un.sun_path + 1;
+                /* fix57: abstract names are NOT NUL-terminated;
+                 * bound by ulen or snprintf reads trailing
+                 * garbage ("/dev/socket/zygote<junk>") and
+                 * android_get_control_socket strcmp fails. */
+                size_t nlen = ulen > offsetof(struct sockaddr_un,
+                                              sun_path) + 1
+                    ? ulen - offsetof(struct sockaddr_un, sun_path) - 1
+                    : 0;
+                char nm[sizeof(un.sun_path)];
+                if (nlen >= sizeof(nm)) nlen = sizeof(nm) - 1;
+                memcpy(nm, un.sun_path + 1, nlen);
+                nm[nlen] = 0;
                 const char *guest = NULL;
                 if (!strncmp(nm, "skernel-", 8)) {
                     const char *slash = strchr(nm, '/');
@@ -7508,7 +7557,7 @@ static int supervise(int nfd, pid_t initial) {
                         offsetof(struct sockaddr_un, sun_path) +
                         strlen(out.sun_path) + 1);
                     socklen_t wlen = olen < cap ? olen : cap;
-                    fprintf(stderr, "skernel: %s fix56 pid=%d fd=%d "
+                    fprintf(stderr, "skernel: %s fix57 pid=%d fd=%d "
                             "-> %s\n", syscall_name(nr), req.pid,
                             (int)req.data.args[0], out.sun_path);
                     if (child_write(req.pid, req.data.args[1], &out,
