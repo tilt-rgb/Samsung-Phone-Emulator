@@ -626,3 +626,16 @@ finalizer/release-func getters, true for boolean success,
 Preload only; real rendering still needs real libhwui.
 Marker `p7-fix43-hwuistub`, handler fix43. Rootfs contents
 only, no guest files in repo.
+
+## P7 fix44 hwui stub outline atomics
+Fix43 log: REGRESSION CANNOT LINK app_process64/bootanimation
+cannot locate __aarch64_ldadd8_relax referenced by memfd lib;
+dalvikvm still PASS. Cause: hwui stub compiled by clang with
+outline atomics (default for armv8-a+lse target), emitting
+compiler-rt helper calls bionic does not provide. Fix44:
+rebuild hwui stub (and crash handler) with
+-mno-outline-atomics; audit of all rootfs system/lib64 .so
+undefined symbols found libhwui was the only __aarch64_*
+offender; rebuilt stub undefined is only strlen (libc).
+Marker `p7-fix44-hwuistub`, handler fix44. Rootfs contents
+only, no guest files in repo.
