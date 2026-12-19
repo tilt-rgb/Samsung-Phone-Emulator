@@ -995,3 +995,37 @@ mnt/{user,pass_through,installer,androidwritable},
 storage/emulated, data/{user,user_de,system,misc}. p7-test
 P7-KEY grep fix65|CAPBSET|fs_prepare|mkdir parents. Marker
 `p7-fix65-mkdirparents`, handler fix65. Own source only.
+
+## P7 fix66 setgroups/identity interposers (host seccomp ENOSYS)
+Fix65 log: fs_prepare_dir passed (mount /mnt/user/0 ->
+/storage faked), forkSystemServer forked again (child
+28157, parent Accepting), child died setgroups ENOSYS
+gids.size=28 (Zygote.cpp:573). Supervisor already faked
+setgroups/setresuid/setresgid/capset in handle_identity,
+but ENOSYS proves host untrusted_app seccomp answers
+before supervisor notify (same proven pattern as
+rt_sigaction(34) fix32, mount fix52) -- so preload
+interposers. Guest libandroid_runtime SpecializeCommon
+disasm sequence: setgroups -> setresgid ->
+set_system_seccomp_filter via prctl(PR_SET_SECCOMP) ->
+cpuset (warn only) -> setresuid -> prctl -> setrlimit ->
+capset -> selinux_android_setcontext. A real guest
+seccomp filter would stack over host+supervisor and errno
+syscalls the supervisor must intercept, so PR_SET_SECCOMP
+is faked too. Fix66 crash_handler.c interposes
+setgroups/getgroups (stores up to 64 gids),
+setresgid/setresuid/setgid/setuid/setregid/setreuid/
+setfsgid/setfsuid, getuid/geteuid/getgid/getegid/
+getresuid/getresgid answering from the fake identity
+after a set and raw-syscall passthrough before (keeping
+the supervisor uid/gid 0 lie), capset/setrlimit faked,
+prctl fakes PR_CAPBSET_DROP and PR_SET_SECCOMP; each
+fake logs once with fix66 marker. Supervisor defense:
+handle_identity logs "fake identity nr=... fix66" for
+direct-syscall callers and fakes prctl(PR_SET_SECCOMP).
+Rootfs seeds *_seapp_contexts (plat/system_ext/product/
+vendor from super_dump) ahead of selinux setcontext.
+p7-test P7-KEY grep fix66|CAPBSET|fs_prepare|mkdir
+parents|setgroups|setres|PR_SET_SECCOMP|setcontext|
+SystemServer. Marker `p7-fix66-setgroups`, handler
+fix66. Own source only, no guest files in repo.

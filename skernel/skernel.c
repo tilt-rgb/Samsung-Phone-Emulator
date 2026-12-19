@@ -6725,7 +6725,23 @@ static int handle_identity(int nfd, struct seccomp_notif *req,
     case __NR_setregid: case __NR_setresuid: case __NR_setresgid:
     case __NR_setgroups: case __NR_setfsuid: case __NR_setfsgid:
         /* Pretend success: guest init/zygote will ask; real uid
-         * never changes. Identity answers above stay consistent. */
+         * never changes. Identity answers above stay consistent.
+         * fix66: on device these never reach here -- host
+         * untrusted_app seccomp errnos setgroups ENOSYS first
+         * (Zygote.cpp:573), so crash_handler.c interposes the
+         * family in the preload; this stays as defense for
+         * direct-syscall callers. Log once. */
+        {
+            static int logged;
+            if (!logged) {
+                logged = 1;
+                fprintf(stderr, "skernel: fake identity nr=%d "
+                        "pid=%d fix66\n", nr, req->pid);
+                fprintf(g_log, "skernel: fake identity nr=%d "
+                        "pid=%d fix66\n", nr, req->pid);
+                fflush(g_log);
+            }
+        }
         respond(nfd, req, 0, 0, 0);
         return 1;
     case __NR_uname: {
@@ -6784,6 +6800,24 @@ static int handle_identity(int nfd, struct seccomp_notif *req,
                         "cap=%llu pid=%d fix64\n",
                         (unsigned long long)req->data.args[1],
                         req->pid);
+                fflush(g_log);
+            }
+            respond(nfd, req, 0, 0, 0);
+            return 1;
+        }
+        if (req->data.args[0] == PR_SET_SECCOMP) {
+            /* fix66: guest SpecializeCommon installs the system
+             * seccomp filter after setresgid; a real guest
+             * filter would errno/trap syscalls the supervisor
+             * must notify-intercept. Preload prctl interposer
+             * fakes the libc path; defense for direct syscall. */
+            static int logged;
+            if (!logged) {
+                logged = 1;
+                fprintf(stderr, "skernel: fake prctl "
+                        "PR_SET_SECCOMP pid=%d fix66\n", req->pid);
+                fprintf(g_log, "skernel: fake prctl "
+                        "PR_SET_SECCOMP pid=%d fix66\n", req->pid);
                 fflush(g_log);
             }
             respond(nfd, req, 0, 0, 0);

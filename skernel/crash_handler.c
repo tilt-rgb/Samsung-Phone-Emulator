@@ -169,7 +169,7 @@ int sigaction(int sig,const void *act_,void *old_){
     struct bionic_sigaction *old=old_;
     if(sig==34){
         if(old)memset(old,0,sizeof(*old));
-        put("SKERNEL-CRASH sigaction(34) faked fix65\n");
+        put("SKERNEL-CRASH sigaction(34) faked fix66\n");
         return 0;
     }
     kv("SKERNEL-CRASH sigaction sig=",(unsigned long)sig);
@@ -200,29 +200,29 @@ static void putsafe(const char *s){put(s?s:"(null)");}
 int mount(const char *src,const char *tgt,const char *fstype,
           unsigned long flags,const void *data){
     (void)data;
-    put("SKERNEL-CRASH mount faked fix65 src=");putsafe(src);
+    put("SKERNEL-CRASH mount faked fix66 src=");putsafe(src);
     put(" tgt=");putsafe(tgt);
     put(" fstype=");putsafe(fstype);
     kv(" flags=",flags);
     return 0;
 }
 int umount2(const char *tgt,int flags){
-    put("SKERNEL-CRASH umount2 faked fix65 tgt=");putsafe(tgt);
+    put("SKERNEL-CRASH umount2 faked fix66 tgt=");putsafe(tgt);
     kv(" flags=",(unsigned long)(unsigned)flags);
     return 0;
 }
 int umount(const char *tgt){
-    put("SKERNEL-CRASH umount faked fix65 tgt=");putsafe(tgt);
+    put("SKERNEL-CRASH umount faked fix66 tgt=");putsafe(tgt);
     put("\n");
     return 0;
 }
 int setns(int fd,int nstype){
-    kv("SKERNEL-CRASH setns faked fix65 fd=",(unsigned long)fd);
+    kv("SKERNEL-CRASH setns faked fix66 fd=",(unsigned long)fd);
     kv("SKERNEL-CRASH setns nstype=",(unsigned long)nstype);
     return 0;
 }
 int chroot(const char *path){
-    put("SKERNEL-CRASH chroot faked fix65 path=");putsafe(path);
+    put("SKERNEL-CRASH chroot faked fix66 path=");putsafe(path);
     put("\n");
     return 0;
 }
@@ -241,12 +241,169 @@ int prctl(int option,unsigned long a,unsigned long b,
     if(option==24/*PR_CAPBSET_DROP*/){
         static int logged;
         if(!logged){logged=1;
-            kv("SKERNEL-CRASH prctl CAPBSET_DROP faked fix65 cap=",a);}
+            kv("SKERNEL-CRASH prctl CAPBSET_DROP faked fix66 cap=",a);}
+        return 0;
+    }
+    if(option==22/*PR_SET_SECCOMP*/){
+        /* fix66: SpecializeCommon installs the system seccomp
+         * filter (set_system_seccomp_filter -> prctl) right
+         * after setresgid. A real guest filter would stack on
+         * the host+supervisor filters and errno/trap syscalls
+         * the supervisor must notify-intercept, so fake it:
+         * guest seccomp is virtual like its namespace. */
+        static int logged;
+        if(!logged){logged=1;
+            kv("SKERNEL-CRASH prctl PR_SET_SECCOMP faked fix66 mode=",a);}
         return 0;
     }
     long r=sys5(167,option,(long)a,(long)b,(long)c,(long)d);
     if(r<0&&r>-4096)return -1;
     return (int)r;
+}
+/* fix66: forkSystemServer child died setgroups ENOSYS
+ * (Zygote.cpp:573, gids.size=28). Supervisor handle_identity
+ * already fakes setgroups/setresuid/setresgid/capset, but
+ * ENOSYS proves the host untrusted_app seccomp errnos them
+ * before the supervisor notify ever fires (same proven
+ * pattern as rt_sigaction(34) fix32, mount fix52). Guest
+ * libandroid_runtime SpecializeCommon disasm sequence:
+ * setgroups -> setresgid -> set_system_seccomp_filter
+ * (prctl, faked above) -> createProcessGroup/cpuset (warn
+ * only) -> setresuid -> prctl -> setrlimit -> capset ->
+ * selinux_android_setcontext/setcon. Interpose the identity
+ * family here, store the fake identity per-process (fork
+ * child only; zygote parent untouched), and answer
+ * getuid/getgid/getgroups/getresuid/getresgid from it once
+ * set; before that, raw-syscall passthrough so the
+ * supervisor identity lie (uid/gid 0) still answers.
+ * capset/setrlimit faked too: same host-seccomp class,
+ * raising caps/rlimits as app can never succeed for real.
+ * aarch64: setgid=144 setuid=146 setresuid=147
+ * getresuid=148 setresgid=149 getresgid=150 setfsuid=151
+ * setfsgid=152 getgroups=158 setgroups=159 setrlimit=164
+ * getuid=174 geteuid=175 getgid=176 getegid=177 capset=91 */
+static int id_uid=-1,id_euid=-1,id_gid=-1,id_egid=-1;
+static unsigned id_groups[64];
+static int id_ngroups=-1;
+static unsigned id_logged;
+static void id_log(unsigned bit,const char *what,unsigned long v){
+    if(id_logged&bit)return;
+    id_logged|=bit;
+    kv(what,v);
+}
+int setgroups(unsigned long size,const unsigned *list){
+    unsigned long n=size>64?64:size;
+    for(unsigned long i=0;i<n;i++)id_groups[i]=list?list[i]:0;
+    id_ngroups=(int)n;
+    id_log(1,"SKERNEL-CRASH setgroups faked fix66 n=",size);
+    return 0;
+}
+int getgroups(int size,unsigned *list){
+    if(id_ngroups<0){
+        long r=sys3(158,size,(long)list,0);
+        if(r<0&&r>-4096)return -1;
+        return (int)r;
+    }
+    if(size==0)return id_ngroups;
+    if(size<id_ngroups)return -1;
+    for(int i=0;i<id_ngroups;i++)list[i]=id_groups[i];
+    return id_ngroups;
+}
+int setresgid(unsigned r,unsigned e,unsigned s){
+    (void)s;
+    if(r!=0xffffffffU)id_gid=(int)r;
+    if(e!=0xffffffffU)id_egid=(int)e;
+    id_log(2,"SKERNEL-CRASH setresgid faked fix66 gid=",e);
+    return 0;
+}
+int setresuid(unsigned r,unsigned e,unsigned s){
+    (void)s;
+    if(r!=0xffffffffU)id_uid=(int)r;
+    if(e!=0xffffffffU)id_euid=(int)e;
+    id_log(4,"SKERNEL-CRASH setresuid faked fix66 uid=",e);
+    return 0;
+}
+int setgid(unsigned g){
+    id_gid=id_egid=(int)g;
+    id_log(8,"SKERNEL-CRASH setgid faked fix66 gid=",g);
+    return 0;
+}
+int setuid(unsigned u){
+    id_uid=id_euid=(int)u;
+    id_log(16,"SKERNEL-CRASH setuid faked fix66 uid=",u);
+    return 0;
+}
+int setregid(unsigned r,unsigned e){
+    if(r!=0xffffffffU)id_gid=(int)r;
+    if(e!=0xffffffffU)id_egid=(int)e;
+    id_log(32,"SKERNEL-CRASH setregid faked fix66 gid=",e);
+    return 0;
+}
+int setreuid(unsigned r,unsigned e){
+    if(r!=0xffffffffU)id_uid=(int)r;
+    if(e!=0xffffffffU)id_euid=(int)e;
+    id_log(64,"SKERNEL-CRASH setreuid faked fix66 uid=",e);
+    return 0;
+}
+int setfsgid(unsigned g){
+    int prev=id_egid<0?0:id_egid;
+    id_log(128,"SKERNEL-CRASH setfsgid faked fix66 gid=",g);
+    return prev;
+}
+int setfsuid(unsigned u){
+    int prev=id_euid<0?0:id_euid;
+    id_log(256,"SKERNEL-CRASH setfsuid faked fix66 uid=",u);
+    return prev;
+}
+unsigned getuid(void){
+    if(id_uid>=0)return (unsigned)id_uid;
+    return (unsigned)sys3(174,0,0,0);
+}
+unsigned geteuid(void){
+    if(id_euid>=0)return (unsigned)id_euid;
+    return (unsigned)sys3(175,0,0,0);
+}
+unsigned getgid(void){
+    if(id_gid>=0)return (unsigned)id_gid;
+    return (unsigned)sys3(176,0,0,0);
+}
+unsigned getegid(void){
+    if(id_egid>=0)return (unsigned)id_egid;
+    return (unsigned)sys3(177,0,0,0);
+}
+int getresuid(unsigned *r,unsigned *e,unsigned *s){
+    if(id_uid<0&&id_euid<0){
+        long v=sys3(148,(long)r,(long)e,(long)s);
+        if(v<0&&v>-4096)return -1;
+        return (int)v;
+    }
+    if(r)*r=(unsigned)(id_uid<0?id_euid:id_uid);
+    if(e)*e=(unsigned)(id_euid<0?id_uid:id_euid);
+    if(s)*s=(unsigned)(id_euid<0?id_uid:id_euid);
+    return 0;
+}
+int getresgid(unsigned *r,unsigned *e,unsigned *s){
+    if(id_gid<0&&id_egid<0){
+        long v=sys3(150,(long)r,(long)e,(long)s);
+        if(v<0&&v>-4096)return -1;
+        return (int)v;
+    }
+    if(r)*r=(unsigned)(id_gid<0?id_egid:id_gid);
+    if(e)*e=(unsigned)(id_egid<0?id_gid:id_egid);
+    if(s)*s=(unsigned)(id_egid<0?id_gid:id_egid);
+    return 0;
+}
+int capset(void *hdr,void *data){
+    (void)hdr;(void)data;
+    id_log(512,"SKERNEL-CRASH capset faked fix66 hdr=",
+           (unsigned long)hdr);
+    return 0;
+}
+int setrlimit(int resource,const void *rlim){
+    (void)rlim;
+    id_log(1024,"SKERNEL-CRASH setrlimit faked fix66 resource=",
+           (unsigned long)resource);
+    return 0;
 }
 __attribute__((constructor)) static void init(void){
     struct bionic_sigaction sa;memset(&sa,0,sizeof(sa));
@@ -254,5 +411,5 @@ __attribute__((constructor)) static void init(void){
     sigaction(SIGSEGV,&sa,0);
     sigaction(SIGBUS,&sa,0);
     sigaction(SIGABRT,&sa,0);
-    put("SKERNEL-CRASH handler installed fix65\n");
+    put("SKERNEL-CRASH handler installed fix66\n");
 }
