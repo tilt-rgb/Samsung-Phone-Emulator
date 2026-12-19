@@ -1712,3 +1712,37 @@ DT_NEEDED. Packaging as fix76-85 (tar rootfs/ prefix 949
 entries, placeholder + stored injection, zipalign ok, v2/v3
 same cert, resources.arsc stored, tar listing inside final
 APK + extraction simulation ok). Own source only.
+
+## fix87: supervisor-emulated pread64 for .apk fds (PowerProfile)
+Device log fix86: AMS advanced (StartActivityManager 3297ms,
+registry acquire working) and died in AMS ctor:
+BatteryStatsService -> PowerProfile -> Resources.getXml(
+0x1170079) NotFoundException File res/xml/power_profile.xml,
+AssetManager.nativeOpenXmlAsset, preceded by ziparchive
+"failed to read at offset 41045227" / "failed reading lfh
+name". Proven: 41045227 is exactly that entry's local-header
+offset in guest framework-res.apk; rootfs copy is
+byte-identical to super_dump (md5 65f442bf..., 42772693B,
+9366 entries, res/xml/power_profile.xml 6508B deflated) and
+rootfs has no vendor/product overlay dirs, no
+/data/resource-cache idmaps, so no RRO/idmap seeding was the
+missing piece -- the AssetManager zip fd read itself failed
+(arsc is mmap'd so the ID resolved to the path; xml assets
+need pread; dead fd after forkSystemServer specialization
+is the prime suspect, errno unproven until this log).
+Fix: supervisor intercepts pread64 for fds whose record orig
+path ends .apk, emulates via pidfd_getfd+pread, logs
+fd/path/off/count/result/errno, and on failure serves from
+the rootfs file named by the record (resurrect=1). Fd records
+keep orig guest path across tombstone (path still answers
+/dev/null to readlink); record table evicts tombstones when
+full instead of silently dropping new records. Same class
+covers later framework-res xml/raw reads (Power/Display/
+PackageManager config xmls). Marker p7-fix87-powerprofile,
+log bump fix87. Supervisor musl static-pie 356648B no glibc;
+preload clang -fno-builtin -mno-outline-atomics, memset byte
+loop no self-call in disasm, 39 exports. Packaging as
+fix76-86 (tar rootfs/ prefix 949 entries, placeholder +
+stored injection, zipalign ok, v2/v3 same cert,
+resources.arsc stored, tar listing inside final APK +
+extraction check ok). Own source only.
