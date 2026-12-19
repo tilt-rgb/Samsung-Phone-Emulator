@@ -1418,3 +1418,62 @@ cert 2e75d2f5); verified tar listing inside final APK by
 stream (marker, p7-test fix79, libhwui nBuild log, crash
 handler fix79, Roboto) -- /tmp was full, no file
 extraction sim this round. Own source only.
+
+fix80 (font identity offset-encoded + axes side table):
+device log fix79 (log40_9_gmew): duplicate repeated, now
+path=/system/fonts/Roboto-Regular.ttf weight=400 slant=0
+axes= empty. P7-KEY tail-80 grep keeps LATER lines, yet only
+nBuild #0 weight=100 axes=0 and #1 weight=200 axes=0 appear
+before the FATAL -- so only two builds ran; the second
+addFont already collided at 400/0. Dex-proven flow (guest
+framework.jar, custom dex parser): SystemFonts
+.createFontFamily sets weight/slant/ttcIndex from
+FontConfig$Font style + setFontVariationSettings(String)
+(FontListParser builds the string from <axis> tags via
+FontVariationAxis.toFontVariationSettings); Font$Builder
+.build() skips analyzeStyle when weight/slant set (analyze
+only fills unset -1 from wght/ital axes, else defaults
+400/0), clamps weight [1,1000], nInitBuilder()J, per axis
+nAddAxis(JIF)V (builder, OpenType tag, float value), then
+nBuild(J,ByteBuffer,String,String,I,Z,I)J (builder, buffer,
+path, locale, weight, slant bool, ttcIndex) or
+nClone(JJIZI)J. Font.getStyle unpacks nGetPackedStyle
+(weight low16, italic bit16); getAxes reads nGetAxisCount +
+nGetAxisInfo long tag<<32|floatbits; getBuffer first
+replaces mNativePtr via nCloneFont. Guest fonts.xml
+sans-serif in order: Roboto-Regular 100,200,...,900 normal
+(axes ital=0,wdth=100,wght=<weight>) then same italic
+(ital=1) -- 18 unique weight/slant, NO two 400/0 entries
+(sans-serif-condensed same with wdth=75); identifier
+weight|slant<<16 cannot collide on a real device, and
+analyzeStyle derives nothing here since weight/slant are
+explicit. Conclusion: arena slot storage does not read back
+in guest for slot2 (packed) / slot8 (axis count), while
+slot3 buffer + slot4 path did read back in the same
+toString; host test of the same C logic passes, so the
+failure is guest-integration-side, exact mechanism still
+unproven. Fix80 stops depending on slot readback: Font
+objects allocate in a dedicated arena band (16MB..48MB)
+whose offset encodes packed style (index=(slant?1000:0)+
+weight-1, 64 slots/style; generic dummies rotate only in
+low 16MB and can never zero the font band);
+nGetPackedStyle decodes offset first, slot2 second, 400
+last. Axes go to a side table keyed by builder/font offset
+(mirrored on copy), consulted by nBuild copy /
+nGetAxisCount / nGetAxisInfo whenever slot8 reads 0.
+Diagnostics: nInitBuilder (24), nAddAxis (72, tag/valbits/
+slot vs side count), nBuild (96, builder/font offsets,
+slot2), nGetPackedStyle (96, slot2 vs decoded vs ret) --
+all skernel-hwui fix80; p7-test P7-KEY tail 80->160 so the
+whole first family sequence fits. Host test: 18 combos
+pass packed+axes even with slot2/slot8 forcibly zeroed.
+Packed style fix77 / buffer global fix78 preserved; clone
+paths allocate offset-encoded too. Marker
+p7-fix80-fontidentity, log bump fix80. Preload clang
+-fno-builtin -mno-outline-atomics, memset byte loop no
+self-call, exports identical (31); hwui stub exports
+identical (35), SONAME libhwui.so, no undefined.
+Supervisor clang aarch64-linux-musl sysroot static-pie,
+no glibc. Packaging as fix76-79 (tar rootfs/ prefix,
+placeholder + stored injection, zipalign/apksigner same
+cert). Own source only.
