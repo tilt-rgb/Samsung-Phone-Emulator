@@ -1477,3 +1477,36 @@ Supervisor clang aarch64-linux-musl sysroot static-pie,
 no glibc. Packaging as fix76-79 (tar rootfs/ prefix,
 placeholder + stored injection, zipalign/apksigner same
 cert). Own source only.
+
+## fix81: @CriticalNative arg convention (font stub)
+Device log fix80 diagnostic proved the offset: nInitBuilder
+builder_off=186112 and nBuild builder_off/weight/path all
+correct, but nAddAxis builder_off/tag empty (negative; log_int
+did not print negatives) with float values correct, and
+nGetPackedStyle font_off/decoded empty/0, ret=-1 (fallback bug:
+slot2=-1 passed the nonzero test) -> weight FATAL on first
+font. Dex annotation audit (framework.jar): Font$Builder
+.nAddAxis, Font.nCloneFont/nGetAxisCount/nGetAxisInfo/
+nGetIndex/nGetPackedStyle/nGetSourceId are @CriticalNative --
+called with NO JNIEnv/clazz, only the declared Java args.
+nBuild/nInitBuilder are plain JNI (env/clazz), nClone/
+nNewByteBuffer/nGetFontPath/nGetLocaleList are @FastNative
+(env/clazz present). The stub special-cases assumed env/clazz
+everywhere, so CriticalNative methods read builder/font ptr
+from the tag/clazz slot. Fix: CriticalNative signatures drop
+env/clazz (nAddAxis(builder,tag,value), nGetPackedStyle(ptr),
+nCloneFont(ptr), nGetAxisCount/Info, nGetIndex,
+nGetSourceId); log_int prints negatives; packed fallback
+requires slot2>0. Offset-encoded identity (fix80) kept as
+defense. Host test (qemu-aarch64, real JNI convention:
+normal/FastNative with env+clazz, CriticalNative without):
+18 weight/slant combos pass packed style, axis count/tag/
+value, buffer identity, clone. Marker
+p7-fix81-criticalnative, log bump fix81. Preload clang
+-fno-builtin -mno-outline-atomics, memset byte loop no
+self-call, exports identical (31); hwui stub exports
+identical (35), SONAME libhwui.so, no undefined. Supervisor
+musl 353504B, no glibc. Packaging as fix76-80 (tar rootfs/
+prefix 932 entries, placeholder + stored injection,
+zipalign/apksigner same cert, extraction simulation ok).
+Own source only.
