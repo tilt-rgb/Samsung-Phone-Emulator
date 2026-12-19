@@ -228,3 +228,29 @@ VM: SF-SYNTH PASS with real-shape parcel (layers=1 layerId=7
 what=0x200000 bufferData=1, 4x2 RGB565 red presented as
 ff0000ff, release+completed byte-exact with sizes),
 FRAME-TEST PASS 90 frames, BINDER_TEST PASSED.
+
+## P6 fix5: real layer_state_t::write shape (disassembly-proved)
+
+Fix4 on device: parser consumed to end (pos 764/1112) but read
+handle=null layerId=4/0 what=0 bufferData=0, no frame. Its
+synthetic mirrored its own wrong assumptions. Fix5 re-derived
+the shape from guest libgui layer_state_t::write (0xe9b7c):
+
+- writeFloatVector + 6-float FloatRect-like field exist after
+  color (fix4 denied/removed them).
+- WindowInfo::writeToParcel is called directly, no
+  writeParcelable marker/size; empty name = single i32 0.
+- Region/HdrMetadata helpers write len+payload, NO fdCount
+  (unlike Parcel::write(Flattenable) for GraphicBuffer/Fence).
+- Extra binder after listeners vector.
+- BlurRegion is 64B (u32 + 5 floats + 4 i32 + 6 floats).
+- stretchEffect is writeInplace(40), no flattenable header.
+- SurfaceControl nullable: bool, client, handle, layerId,
+  name string16, 4x u32.
+
+Also adds lean `sf: txnDump` (binder object offsets/types/
+handles + first 192B of words) to DIAG so any remaining desync
+is visible in one photo. Rootfs `p6-bootanim-fix5-layer-state-real`.
+VM: SF-SYNTH PASS with corrected real-shape parcel (layerId=7
+what=0x200000 bufferData=1, frame presented, release+completed),
+FRAME-TEST PASS 90, BINDER_TEST PASSED. Not yet on device.

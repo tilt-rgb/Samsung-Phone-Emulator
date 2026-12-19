@@ -3954,6 +3954,51 @@ static void rd_parcelable_skip(struct parcel_rd *r) {
         if (r->pos > r->size) r->pos = r->size;
     }
 }
+
+/* P6 fix5, proved by guest layer_state_t::write disassembly:
+ * Region/HdrMetadata are written by local helpers as
+ * writeInt32(flattenedSize)+writeInplace(size): NO fdCount word
+ * (unlike Parcel::write(Flattenable) for GraphicBuffer/Fence).
+ * fix4 used rd_flattenable_skip there, overconsuming 4B+ each. */
+static void rd_region_skip(struct parcel_rd *r) {
+    int32_t len = parcel_rd_i32(r);
+    if (len > 0) rd_skip(r, ((size_t)len + 3) & ~(size_t)3);
+}
+static void rd_string16_skip(struct parcel_rd *r) {
+    int32_t len = parcel_rd_i32(r);
+    if (len >= 0)
+        rd_skip(r, (((size_t)(len + 1) * 2) + 3) & ~(size_t)3);
+}
+/* gui::WindowInfo::writeToParcel is called DIRECTLY (no
+ * writeParcelable marker/size). Empty name writes only i32 0.
+ * Non-empty: i32 1, token binder, i64 id, i32, name utf8-as-utf16,
+ * i32x8, floatx11 (transform), i32x3, name2, i32x2,
+ * InputApplicationInfo (size header covering size word + binder +
+ * name + i64), Region, Region, bool, binder, binder, binder.
+ * Sequence from guest disassembly 0x14e8d4. */
+static void rd_windowinfo_skip(struct parcel_rd *r, pid_t from) {
+    int32_t present = parcel_rd_i32(r);
+    if (!present) return;
+    (void)rd_binder(r, from);
+    (void)parcel_rd_i64(r);
+    (void)parcel_rd_i32(r);
+    rd_string16_skip(r);
+    rd_skip(r, 8 * 4 + 11 * 4 + 3 * 4);
+    rd_string16_skip(r);
+    rd_skip(r, 2 * 4);
+    size_t start = r->pos;
+    int32_t size = parcel_rd_i32(r); /* InputApplicationInfo */
+    if (size >= 4) {
+        r->pos = start + (size_t)size;
+        if (r->pos > r->size) r->pos = r->size;
+    }
+    rd_region_skip(r);
+    rd_region_skip(r);
+    (void)parcel_rd_i32(r); /* bool */
+    (void)rd_binder(r, from);
+    (void)rd_binder(r, from);
+    (void)rd_binder(r, from);
+}
 /* Last transaction-completed callback seen in a layer_state.
  * BLAST registers one per apply(); echoing it in code 1 keeps its
  * pending-transaction bookkeeping moving. Release itself is the
@@ -3991,7 +4036,9 @@ static void rd_nullable_surfacecontrol_skip(struct parcel_rd *r,
     if (!has) return;
     (void)rd_binder(r, from); /* client */
     (void)rd_binder(r, from); /* handle */
-    rd_skip(r, 20); /* layerId, transformHint, w, h, format */
+    (void)parcel_rd_i32(r); /* layerId */
+    rd_string16_skip(r); /* name (SurfaceControl::writeToParcel) */
+    rd_skip(r, 16); /* transformHint, w, h, format */
 }
 
 /* Supervisor-originated one-way transaction to a guest listener.
@@ -4234,15 +4281,20 @@ static void sf_parse_layer_state(int nfd, struct parcel_rd *r,
     rd_nullable_surfacecontrol_skip(r, from->tgid); /* relative */
     rd_nullable_surfacecontrol_skip(r, from->tgid); /* parent */
     rd_skip(r, 16); /* color f32 x4 */
-    rd_parcelable_skip(r); /* WindowInfo */
-    rd_flattenable_skip(r); /* transparentRegion */
+    { /* writeFloatVector: count + floats (fix5: was missing) */
+        int32_t n = parcel_rd_i32(r);
+        if (n > 0 && n < 1024) rd_skip(r, (size_t)n * 4);
+    }
+    rd_skip(r, 24); /* FloatRect-like 6 floats (fix5: was missing) */
+    rd_windowinfo_skip(r, from->tgid);
+    rd_region_skip(r); /* transparentRegion: len+payload, no fdCount */
     uint32_t transform = (uint32_t)parcel_rd_i32(r);
     rd_skip(r, 4 + 4 + 4 + 16);
     /* transformToDisplayInverse, borderEnabled, borderWidth,
      * borderColor f32x4 */
     uint32_t dataspace = (uint32_t)parcel_rd_i32(r);
-    rd_flattenable_skip(r); /* hdrMetadata */
-    rd_flattenable_skip(r); /* surfaceDamageRegion */
+    rd_region_skip(r); /* hdrMetadata: len+payload, no fdCount */
+    rd_region_skip(r); /* surfaceDamageRegion */
     int32_t api = parcel_rd_i32(r);
     int32_t has_sideband = parcel_rd_i32(r);
     if (has_sideband) {
@@ -4257,13 +4309,14 @@ static void sf_parse_layer_state(int nfd, struct parcel_rd *r,
     rd_parcelable_skip(r); /* metadata */
     rd_skip(r, 16 + 4 + 4); /* bgColor, bgDataspace, agnostic */
     rd_callback_vector_skip(r, from->tgid); /* listeners */
+    (void)rd_binder(r, from->tgid); /* extra binder after listeners */
     rd_skip(r, 4 + 4 + 4); /* shadow, priority, frameRate */
     rd_skip(r, 4 * 4); /* compat/change/default/category bytes */
     rd_skip(r, 4 + 4); /* smoothSwitchOnly, selectionStrategy */
     rd_skip(r, 4 + 4 + 4); /* fixedHint, autoRefresh, dimming */
     int32_t blur = parcel_rd_i32(r);
-    if (blur > 0 && blur < 1024) rd_skip(r, (size_t)blur * 40);
-    rd_flattenable_skip(r); /* stretchEffect */
+    if (blur > 0 && blur < 1024) rd_skip(r, (size_t)blur * 64); /* u32+5f+4i32+6f */
+    rd_skip(r, 40); /* stretchEffect: writeInplace(40), no header */
     rd_skip(r, 16 + 16); /* bufferCrop, destinationFrame */
     rd_skip(r, 4 + 4); /* isTrustedOverlay, dropInputMode */
     int32_t has_buffer_data = parcel_rd_i32(r);
@@ -4284,7 +4337,45 @@ static void sf_parse_layer_state(int nfd, struct parcel_rd *r,
 }
 
 static void sf_set_transaction_state(int nfd, struct parcel_rd *r,
-                                     struct bproc *from) {
+                                     struct bproc *from,
+                                     struct btxn *txn) {
+    /* P6 fix5 lean dump: binder object offsets/types + first words,
+     * so a desync is visible in one DIAG photo. */
+    {
+        char line[512]; int off = 0;
+        off += snprintf(line + off, sizeof(line) - off,
+                        "sf: txnDump size=%zu start=%zu objs=[",
+                        r->size, r->pos);
+        for (size_t i = 0; i < txn->offsets_size / 8 && i < 24; i++) {
+            uint64_t o = txn->offsets[i];
+            uint32_t type = 0, handle = 0;
+            if (o + 8 <= r->size) {
+                memcpy(&type, r->data + o, 4);
+                memcpy(&handle, r->data + o + 8, 4);
+            }
+            off += snprintf(line + off, sizeof(line) - off,
+                            "%s%llu:%08x/%u", i ? " " : "",
+                            (unsigned long long)o, type, handle);
+            if (off > (int)sizeof(line) - 32) break;
+        }
+        snprintf(line + off, sizeof(line) - off, "]");
+        fprintf(g_log, "  %s\n", line);
+        fprintf(stderr, "%s\n", line);
+        for (size_t base = 0; base < r->size && base < 192;
+             base += 32) {
+            off = snprintf(line, sizeof(line),
+                           "sf: txnDump w@%zu:", base);
+            for (size_t k = 0; k < 8 && base + k * 4 + 4 <= r->size;
+                 k++) {
+                uint32_t w;
+                memcpy(&w, r->data + base + k * 4, 4);
+                off += snprintf(line + off, sizeof(line) - off,
+                                " %08x", w);
+            }
+            fprintf(g_log, "  %s\n", line);
+            fprintf(stderr, "%s\n", line);
+        }
+    }
     rd_parcelable_skip(r); /* FrameTimelineInfo */
     uint32_t layers = (uint32_t)parcel_rd_i32(r);
     fprintf(g_log, "  sf: setTransactionState layers=%u from %d\n",
@@ -4345,7 +4436,7 @@ static void binder_virt_txn(int nfd, struct bproc *from,
                txn->code == 8) {
         /* Legacy setTransactionState (BLAST Transaction::apply).
          * One-way from BLAST; reply parcel unused but harmless. */
-        sf_set_transaction_state(nfd, &r, from);
+        sf_set_transaction_state(nfd, &r, from, txn);
         parcel_wr_i32(&w, 0);
     } else if (node->virt == VIRT_SF) {
         parcel_wr_i32(&w, 0); /* exception: none */

@@ -303,7 +303,7 @@ public class MainActivity extends Activity {
         // guestlog, P6 markers, death) always survive; tier-2
         // fills the rest. Chronological order preserved.
         java.util.regex.Pattern tier1 = java.util.regex.Pattern.compile(
-                "sf: (virt|reply|createSurface|setTransactionState|frame #"
+                "sf: (virt|reply|createSurface|setTransactionState|txnDump|layerState|bufferData|frame #"
                 + "|getDynamicDisplayInfo|setPowerMode|layerState|bufferData"
                 + "|release|transactionCompleted|unhandled)"
                 + "|guestlog.*BootAnimation|P6-|bootanimation (pid|exit)"
