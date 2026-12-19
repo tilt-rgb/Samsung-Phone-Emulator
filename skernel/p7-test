@@ -58,7 +58,15 @@ cat /data/p7-dalvik.out
 { head -n 12 /data/p7-dalvik.err; echo P7-ERR-SNIP; tail -n 18 /data/p7-dalvik.err; } | while IFS= read -r l; do echo "P7-ERR dalvikvm: $l"; done
 if [ -f /data/p7-hello.txt ]; then echo "P7 file:"; cat /data/p7-hello.txt; fi
 echo "P7-TRY app_process64"
-timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH -classpath /system/framework/skernel-hello.jar /system/bin dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
+# fix7: device fix6 dalvikvm P7-HELLO/P7-JAVA PASS (P7-RESULT
+# PASS), but app_process still NoClassDefFoundError boot loader
+# even with hello jar opened from -classpath (ziparchive .dm
+# probe). AndroidRuntime::callStaticMain uses JNI FindClass on
+# the main thread, which resolves via the BOOT class loader
+# only -- that is why system_server lives on
+# SYSTEMSERVERCLASSPATH appended to boot. Put hello jar on
+# -Xbootclasspath for the app_process attempt.
+timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH:/system/framework/skernel-hello.jar -classpath /system/framework/skernel-hello.jar /system/bin dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
 echo "P7 app_process exit=$?"
 cat /data/p7-app.out
 { head -n 12 /data/p7-app.err; echo P7-ERR-SNIP; tail -n 18 /data/p7-app.err; } | while IFS= read -r l; do echo "P7-ERR app_process: $l"; done

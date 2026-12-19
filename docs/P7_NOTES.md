@@ -229,3 +229,16 @@ those 10 jars to the rootfs (local only) and uses the real
 list/order in BOOTCLASSPATH; P7-ERR capture now head+tail so
 the first error lines cannot be cut. Rootfs marker
 `p7-fix6-bootclasspath`. Supervisor unchanged from fix5.
+
+## P7 fix7 (device fix6: dalvikvm PASS, app_process still boot-loader NCDFE)
+Fix6 device log (2026-12-19): dalvikvm printed P7-HELLO +
+P7-JAVA PASS, app P7-RESULT PASS. app_process still died
+NoClassDefFoundError boot class loader, but ziparchive probed
+skernel-hello.dm, proving the hello jar WAS opened from
+-classpath. Cause: AndroidRuntime::callStaticMain resolves the
+class with JNI FindClass on the main thread, which uses the
+boot class loader only (system_server works because
+SYSTEMSERVERCLASSPATH is appended to boot). Fix7 appends
+skernel-hello.jar to -Xbootclasspath for the app_process
+attempt. Rootfs marker `p7-fix7-hello-bootclasspath`.
+Supervisor unchanged.
