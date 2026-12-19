@@ -2162,7 +2162,12 @@ static enum path_class resolve_for(struct tracee *t, int dirfd,
     const char *base = t->cwd;
     if (path[0] != '/' && dirfd != AT_FDCWD) {
         const char *p = tracee_fd_path(t, dirfd);
-        if (!p) return PC_PASSTHROUGH;
+        if (!p) {
+            /* unknown dirfd: kernel resolves; keep guest_abs sane
+             * for callers that inspect it (was uninitialized) */
+            snprintf(guest_abs, gcap, "%s", path);
+            return PC_PASSTHROUGH;
+        }
         base = p;
     }
     normalize_guest(base, path, guest_abs, gcap);
@@ -6248,6 +6253,57 @@ static void handle_path_op(int nfd, struct seccomp_notif *req,
             respond(nfd, req, n, 0, 0);
         return;
     }
+    /* fix56: /proc/self/fd/<n> readlink must answer in the guest
+     * namespace. Real target leaks host paths (/data/data/.../
+     * rootfs/..., /memfd:skernel-props, anon_inode:[eventfd] for
+     * binder), which nativeForkSystemServer's FileDescriptorInfo
+     * allowlist rejects; the fd record holds the guest path the
+     * fd was opened as (/dev/binder, /dev/__properties__,
+     * /dev/socket/zygote, rootfs guest path). No record (stdio,
+     * passthrough opens) -> real readlink. */
+    if (nr == __NR_readlinkat && !strncmp(guest_abs, "/proc/", 6)) {
+        const char *p = guest_abs + 6;
+        if (!strncmp(p, "self/fd/", 8)) p += 8;
+        else if (!strncmp(p, "thread-self/fd/", 15)) p += 15;
+        else {
+            char *end = NULL;
+            long pid = strtol(p, &end, 10);
+            if (end && pid == t->tgid && !strncmp(end, "/fd/", 4))
+                p = end + 4;
+            else p = NULL;
+        }
+        if (!p && path[0] >= '0' && path[0] <= '9' &&
+            dirfd != AT_FDCWD) {
+            /* relative readlinkat(<dirfd>, "4") where dirfd is an
+             * opened /proc/self/fd (passthrough open, no record):
+             * identify it via the real fd target */
+            char lp[64], tgt[PATH_MAX];
+            snprintf(lp, sizeof(lp), "/proc/%d/fd/%d", t->tgid, dirfd);
+            ssize_t m = readlink(lp, tgt, sizeof(tgt) - 1);
+            if (m > 0) {
+                tgt[m] = 0;
+                size_t tl = strlen(tgt);
+                if (tl >= 3 && !strcmp(tgt + tl - 3, "/fd"))
+                    p = path;
+            }
+        }
+        if (p && *p >= '0' && *p <= '9') {
+            int fdnum = atoi(p);
+            const char *fp = tracee_fd_path(t, fdnum);
+            if (fp && fp[0]) {
+                size_t cap = req->data.args[3];
+                size_t n = strlen(fp);
+                if (n > cap) n = cap;
+                fprintf(stderr, "skernel: readlink fd fix56 pid=%d "
+                        "fd=%d -> %s\n", req->pid, fdnum, fp);
+                if (child_write(req->pid, req->data.args[2], fp, n) < 0)
+                    respond(nfd, req, 0, -EFAULT, 0);
+                else
+                    respond(nfd, req, n, 0, 0);
+                return;
+            }
+        }
+    }
     if (pc == PC_PASSTHROUGH || pc == PC_PROPS || pc == PC_FAKE_FILE ||
         pc == PC_BINDER) {
         if (pc == PC_PASSTHROUGH) { respond_continue(nfd, req); return; }
@@ -7366,9 +7422,107 @@ static int supervise(int nfd, pid_t initial) {
                     respond(nfd, &req, 0, -EFAULT, 0);
                 else
                     respond(nfd, &req, 0, 0, 0);
+            } else if (fp && fp[0]) {
+                /* fix56: nativeForkSystemServer died "Unable to
+                 * stat 4": fstat on an fd in its fds_to_ignore
+                 * vector (fdsan-tagged fds + control/eventfd/
+                 * datagram globals) failed. If the real fd is
+                 * gone (stale fdsan entry / raw close) but we
+                 * have a guest-path record for it, answer a
+                 * stat consistent with that guest path so
+                 * FileDescriptorInfo can allowlist-check the
+                 * readlink answer above; log it so the log
+                 * names fd 4's identity. Real fd alive ->
+                 * continue untouched. */
+                int sfd = pidfd_getfd_from(t->tgid,
+                                           (int)req.data.args[0]);
+                struct stat st;
+                int real_ok = sfd >= 0 && fstat(sfd, &st) == 0;
+                if (sfd >= 0) close(sfd);
+                if (real_ok) {
+                    respond_continue(nfd, &req);
+                } else {
+                    char host[PATH_MAX];
+                    if (resolve_guest_buf(fp, 0, host, sizeof(host)) == 0 &&
+                        stat(host, &st) == 0) {
+                        st.st_uid = g_uid; st.st_gid = g_gid;
+                    } else {
+                        stat("/dev/null", &st);
+                        st.st_mode = !strncmp(fp, "/dev/socket/", 12)
+                            ? (S_IFSOCK | 0666)
+                            : !strncmp(fp, "/dev/", 5)
+                            ? (S_IFCHR | 0666) : (S_IFREG | 0644);
+                        st.st_uid = 0; st.st_gid = 0;
+                        st.st_size = 0; st.st_nlink = 1;
+                    }
+                    fprintf(stderr, "skernel: fstat fix56 pid=%d "
+                            "fd=%d record=%s real=failed mode=%o "
+                            "faked\n", req.pid,
+                            (int)req.data.args[0], fp,
+                            (unsigned)st.st_mode);
+                    if (child_write(req.pid, req.data.args[1], &st,
+                                    sizeof(st)) < 0)
+                        respond(nfd, &req, 0, -EFAULT, 0);
+                    else
+                        respond(nfd, &req, 0, 0, 0);
+                }
             } else {
                 respond_continue(nfd, &req);
             }
+        }
+        else if (nr == __NR_getsockname || nr == __NR_getpeername) {
+            /* fix56: android_get_control_socket validates
+             * getsockname sun_path == "/dev/socket/<name>";
+             * our init sockets are abstract
+             * skernel-<suppid>-/dev/socket/<name>, so fetch
+             * failed ("Unable to fetch Zygote socket file
+             * descriptor") and the globals stayed -1. Rewrite
+             * abstract skernel-* names back to the guest
+             * filesystem path. No rewrite needed -> continue. */
+            int sfd = pidfd_getfd_from(t->tgid,
+                                       (int)req.data.args[0]);
+            struct sockaddr_un un;
+            socklen_t ulen = sizeof(un);
+            int done = 0;
+            if (sfd >= 0 &&
+                (nr == __NR_getsockname
+                     ? getsockname(sfd, (struct sockaddr *)&un, &ulen)
+                     : getpeername(sfd, (struct sockaddr *)&un, &ulen)) == 0 &&
+                un.sun_family == AF_UNIX && un.sun_path[0] == 0) {
+                const char *nm = un.sun_path + 1;
+                const char *guest = NULL;
+                if (!strncmp(nm, "skernel-", 8)) {
+                    const char *slash = strchr(nm, '/');
+                    if (slash) guest = slash;
+                }
+                if (guest) {
+                    socklen_t cap = 0;
+                    child_read(req.pid, req.data.args[2], &cap,
+                               sizeof(cap));
+                    struct sockaddr_un out;
+                    memset(&out, 0, sizeof(out));
+                    out.sun_family = AF_UNIX;
+                    snprintf(out.sun_path, sizeof(out.sun_path),
+                             "%s", guest);
+                    socklen_t olen = (socklen_t)(
+                        offsetof(struct sockaddr_un, sun_path) +
+                        strlen(out.sun_path) + 1);
+                    socklen_t wlen = olen < cap ? olen : cap;
+                    fprintf(stderr, "skernel: %s fix56 pid=%d fd=%d "
+                            "-> %s\n", syscall_name(nr), req.pid,
+                            (int)req.data.args[0], out.sun_path);
+                    if (child_write(req.pid, req.data.args[1], &out,
+                                    wlen) < 0 ||
+                        child_write(req.pid, req.data.args[2], &olen,
+                                    sizeof(olen)) < 0)
+                        respond(nfd, &req, 0, -EFAULT, 0);
+                    else
+                        respond(nfd, &req, 0, 0, 0);
+                    done = 1;
+                }
+            }
+            if (sfd >= 0) close(sfd);
+            if (!done) respond_continue(nfd, &req);
         }
         else if (nr == __NR_mmap) {
             int domain = 0;

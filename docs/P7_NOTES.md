@@ -810,3 +810,31 @@ Host VM test: audit showed fd3 p7.log close, props/listeners
 close, 190/191 keep, guest ran. Marker
 `p7-fix55-fdallowlist`, handler fix55. Own source only, no
 guest files in repo.
+
+## P7 fix56 fd stat/readlink/getsockname guest namespace
+Fix55 log: fd audit closed fd3 p7.log, kept 190/191, plain
+zygote Accepting command socket connections alive to timeout;
+zygote-ss forkSystemServer died JNI FatalError "(system_server)
+Unable to stat 4". Disassembly of guest libandroid_runtime:
+FileDescriptorInfo::CreateFromFd fstat(fd) loop (EINTR retry),
+called from FileDescriptorTable::Create over fds_to_ignore
+(fdsan-tagged fds + usap/eventfd/datagram globals) in
+ForkCommon pre-fork; readlink /proc/self/fd/<n> then allowlist
+check on the path. Also proven: android_get_control_socket
+(libcutils disasm) validates getsockname sun_path ==
+"/dev/socket/<name>", our abstract skernel-<pid>-/dev/socket/
+zygote fails, hence "Unable to fetch Zygote/USAP socket file
+descriptor" and globals -1.
+Fix56 supervisor: getsockname/getpeername rewrite abstract
+skernel-* names to guest filesystem path; readlinkat
+/proc/self/fd/<n> answers recorded guest path (binder/props/
+socket/rootfs) instead of host/memfd/anon_inode target;
+fstat on a recorded fd whose real fd is gone answers a stat
+consistent with the recorded guest path and logs
+"fstat fix56 ... record=... real=failed faked" naming fd 4.
+resolve_for unknown dirfd no longer leaves guest_abs
+uninitialized. Host VM synthetic x86 guest: readlink guest
+path before/after close, fstat closed recorded fd ok,
+getsockname fd190 -> /dev/socket/zygote. Marker
+`p7-fix56-fdstat`, handler fix56. Own source only, no guest
+files in repo.
