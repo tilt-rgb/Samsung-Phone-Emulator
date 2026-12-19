@@ -1545,3 +1545,37 @@ supervisor musl 353504B, no glibc. Packaging as fix76-81
 injection, zipalign/apksigner same cert, tar listing inside
 final APK + extraction simulation ok). Own source only;
 no guest jars in repo.
+
+## fix83: task profile setters interposed (setThreadGroup)
+Device log fix82: ArtModuleServiceInitializer passed (0ms),
+StartWatchdog, then android.ui thread died FATAL
+SecurityException "No permission to modify given thread" at
+Process.setThreadGroup (UiThread.java:47), preceded by
+libprocessgroup "Failed to find SCHED_SP_TOP_APP task
+profile". Chain (guest dynsyms/strings): Process.setThreadGroup
+JNI in libandroid_runtime.so calls libprocessgroup
+SetTaskProfiles(tid, initializer_list<string_view>, bool)
+with profile name from get_sched_policy_profile_name();
+rootfs has no /system/etc/task_profiles.json/cgroups.json
+(guest etc has both, never seeded), so TaskProfiles loads
+empty, SetTaskProfiles returns false, JNI throws. Seeding
+the JSONs would make real code write host cgroup tasks
+files (supervisor memfd covers /dev/cpuset et al., fix67)
+but also flips cpusets_enabled()/controller probing; guest
+cgroups are virtual, so interpose the profile setters in
+the preload like fix67 sched policy, return true, touch
+nothing: SetTaskProfiles + initializer_list/span C++
+overloads, SetProcessProfiles + Cached + list/span
+overloads, SetUserProfiles (all bool; referenced by
+libandroid_runtime/libbinder/libinputflinger_base/
+libartpalette-system). createProcessGroup/killProcessGroup/
+sendSignalToProcessGroup keep real semantics (AMS kill
+path). Marker p7-fix83-threadgroup, log bump fix83.
+Preload clang -fno-builtin -mno-outline-atomics, memset
+byte loop no self-call, exports 31->39; hwui stub 35
+exports/SONAME/no undefined; supervisor musl 353504B, no
+glibc. Packaging as fix76-82 (tar rootfs/ prefix 949
+entries, placeholder + stored injection, zipalign,
+apksigner same cert, resources.arsc stored, tar listing
+inside final APK + extraction simulation ok). Own source
+only.

@@ -98,7 +98,7 @@ static char dummy_arena[64 << 20];
 static long dummy_off;
 static void* dummy_obj(void) {
     long off = __atomic_fetch_add(&dummy_off, 256, __ATOMIC_RELAXED);
-    /* fix82: generic dummies rotate in the low 16MB only; the
+    /* fix83: generic dummies rotate in the low 16MB only; the
      * 16MB..48MB band is the Font region (offset-encoded packed
      * style, see font_alloc_packed) and must never be handed out
      * (and zeroed) by an unrelated dummy allocation. */
@@ -158,7 +158,7 @@ static long* font_slots(long ptr) {
         return (long*)ptr;
     return 0;
 }
-/* fix82: device log fix79 proved the slot storage does NOT read
+/* fix83: device log fix79 proved the slot storage does NOT read
  * back in guest: only two nBuild ran (weight=100, weight=200,
  * both Roboto-Regular, axes=0) before addFont threw duplicate
  * weight=400/slant=0 -- i.e. nGetPackedStyle fell back to 400
@@ -240,7 +240,7 @@ static void font_copy_axes(long* dst, long* src) {
     if (!src) return;
     long n = src[8];
     if (n <= 0) {
-        /* fix82: slot count read 0 in guest; side table by offset */
+        /* fix83: slot count read 0 in guest; side table by offset */
         long off = (long)((char*)src - dummy_arena);
         long* b = font_axes_bucket(off, 0);
         if (b && b[1] > 0) {
@@ -258,7 +258,7 @@ static void font_copy_axes(long* dst, long* src) {
     if (n > FONT_MAX_AXES) n = FONT_MAX_AXES;
     dst[8] = n;
     for (long i = 0; i < n; i++) dst[9 + i] = src[9 + i];
-    /* fix82: always mirror into the side table by dst offset */
+    /* fix83: always mirror into the side table by dst offset */
     long doff = (long)((char*)dst - dummy_arena);
     long* db = font_axes_bucket(doff, 1);
     db[1] = n;
@@ -270,7 +270,7 @@ static long font_builder_ninit(void* env, void* clazz) {
     long ptr = (long)dummy_obj();
     long n = __atomic_fetch_add(&font_init_log_count, 1, __ATOMIC_RELAXED);
     if (n < 24) {
-        log_str("skernel-hwui: font nInitBuilder fix82 #");
+        log_str("skernel-hwui: font nInitBuilder fix83 #");
         log_int(n);
         log_str(" builder_off=");
         log_int(ptr - (long)dummy_arena);
@@ -278,14 +278,14 @@ static long font_builder_ninit(void* env, void* clazz) {
     }
     return ptr;
 }
-/* fix82: @CriticalNative (dex-proven) -- NO env/clazz args. */
+/* fix83: @CriticalNative (dex-proven) -- NO env/clazz args. */
 static void font_builder_naddaxis(long builder, int tag, float value) {
     long* obj = font_slots(builder);
     union { float f; unsigned int u; } v;
     v.f = value;
     long pair = ((long)(unsigned int)tag << 32) | v.u;
     long boff = builder - (long)dummy_arena;
-    /* fix82: side table first (slot readback proved unreliable) */
+    /* fix83: side table first (slot readback proved unreliable) */
     font_axes_side_add(boff, pair);
     long n = obj ? obj[8] : -1;
     if (obj && n >= 0 && n < FONT_MAX_AXES) {
@@ -298,7 +298,7 @@ static void font_builder_naddaxis(long builder, int tag, float value) {
         char t[5];
         t[0] = (char)(tag >> 24); t[1] = (char)(tag >> 16);
         t[2] = (char)(tag >> 8); t[3] = (char)tag; t[4] = 0;
-        log_str("skernel-hwui: font nAddAxis fix82 #");
+        log_str("skernel-hwui: font nAddAxis fix83 #");
         log_int(ln);
         log_str(" builder_off="); log_int(boff);
         log_str(" tag="); log_str(t);
@@ -329,11 +329,11 @@ static long font_builder_nbuild(void* env, void* clazz, long builder,
     if (locale) obj[5] = (long)new_global(env, locale);
     obj[6] = ttc;
     font_copy_axes(obj, font_slots(builder));
-    /* fix82 diagnostic: first 96 builds, with builder/font
+    /* fix83 diagnostic: first 96 builds, with builder/font
      * offsets and both axis counts (slot vs side table). */
     long n = __atomic_fetch_add(&font_build_log_count, 1, __ATOMIC_RELAXED);
     if (n < 96) {
-        log_str("skernel-hwui: font nBuild fix82 #");
+        log_str("skernel-hwui: font nBuild fix83 #");
         log_int(n);
         log_str(" weight="); log_int(weight);
         log_str(" slant="); log_int(slant);
@@ -383,7 +383,7 @@ static int font_packed_style(long ptr) { /* @CriticalNative */
     static long font_packed_log_count;
     long n = __atomic_fetch_add(&font_packed_log_count, 1, __ATOMIC_RELAXED);
     if (n < 96) {
-        log_str("skernel-hwui: font nGetPackedStyle fix82 #");
+        log_str("skernel-hwui: font nGetPackedStyle fix83 #");
         log_int(n);
         log_str(" font_off="); log_int(off);
         log_str(" slot2="); log_int(slot2);
@@ -408,7 +408,7 @@ static long font_clone_font(long ptr) { /* @CriticalNative */
 static int font_axis_count(long ptr) { /* @CriticalNative */
     long* obj = font_slots(ptr);
     long n = obj ? obj[8] : 0;
-    if (n <= 0) /* fix82 side-table fallback */
+    if (n <= 0) /* fix83 side-table fallback */
         n = font_axes_side_count(ptr - (long)dummy_arena);
     if (n < 0) n = 0;
     if (n > FONT_MAX_AXES) n = FONT_MAX_AXES;
