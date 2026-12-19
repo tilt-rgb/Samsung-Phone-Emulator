@@ -7170,7 +7170,7 @@ static void prop_service_setup(void) {
     socklen_t alen = guest_abstract_addr(
         &un, "/dev/socket/property_service");
     if (bind(s, (struct sockaddr *)&un, alen) < 0 ||
-        listen(s, 8) < 0) {
+        listen(s, 128) < 0) {
         fprintf(stderr, "skernel: property_service bind/listen "
                 "abstract: %s\n", strerror(errno));
         close(s);
@@ -7209,7 +7209,7 @@ static int make_init_socket(const char *guest_path) {
     struct sockaddr_un un;
     socklen_t alen = guest_abstract_addr(&un, guest_path);
     if (bind(s, (struct sockaddr *)&un, alen) < 0 ||
-        listen(s, 8) < 0) {
+        listen(s, 128) < 0) {
         fprintf(stderr, "skernel: init socket %s bind/listen: %s\n",
                 guest_path, strerror(errno));
         close(s);
@@ -7227,7 +7227,7 @@ static int make_init_socket(const char *guest_path) {
     }
     close(s);
     fprintf(stderr,
-            "skernel: init socket %s fd=%d abstract=%s fix53\n",
+            "skernel: init socket %s fd=%d abstract=%s fix68 backlog=128\n",
             guest_path, hi, un.sun_path + 1);
     return hi;
 }
@@ -7348,6 +7348,30 @@ static void prop_service_poll(void) {
     }
 }
 
+/* fix68: known init/reserved socket names. Guest ZygoteProcess
+ * uses LocalSocketAddress("zygote", RESERVED) (proven in guest
+ * framework dex) -> libcutils socket_local_client_connect builds
+ * filesystem path /dev/socket/zygote ("/dev/socket/" string in
+ * guest libcutils), which the translation below already mapped
+ * to the supervisor abstract listener held since fix53. Yet the
+ * fix67 system_server child got ECONNREFUSED retrying for 30s:
+ * that is the errno for an ABSTRACT name with no listener
+ * (filesystem path with no listener is ENOENT, verified), so the
+ * connect never reached the translated listener -- either it
+ * arrived as an abstract name (old code: respond_continue into
+ * the HOST abstract namespace, where "zygote" has no listener)
+ * or sockaddr read failed (old code: respond_continue onto the
+ * HOST /dev/socket/zygote). Fix68: translate abstract connects
+ * for known reserved names to the guest listener, never leak a
+ * failed-read connect to the host, and log every /dev/socket
+ * connect/bind result to stderr (g_log is a file on device, so
+ * the fix67 log could not show which path was taken). */
+static const char *const g_reserved_sockets[] = {
+    "zygote", "zygote_secondary", "usap_pool_primary",
+    "usap_pool_secondary", "webview_zygote", "logdw", "logdwr",
+    "property_service", "heapprofd", NULL
+};
+static int g_unix_log_count;
 static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
                                   struct tracee *t, int is_bind) {
     struct sockaddr_un un;
@@ -7356,26 +7380,59 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
     if (len > sizeof(un)) len = sizeof(un);
     if (len < sizeof(sa_family_t) ||
         child_read(req->pid, req->data.args[1], &un, len) < 0) {
-        respond_continue(nfd, req);
+        fprintf(stderr,
+                "skernel: unix %s fix68 pid=%d sockaddr read failed "
+                "len=%zu -> ECONNREFUSED (not leaked to host)\n",
+                is_bind ? "bind" : "connect", req->pid, len);
+        respond(nfd, req, 0, -ECONNREFUSED, 0);
         return;
     }
-    if (un.sun_family != AF_UNIX || un.sun_path[0] != '/') {
-        /* abstract sockets and non-unix: host namespace for now;
-         * abstract names could collide with host services, log it */
-        if (un.sun_family == AF_UNIX)
-            fprintf(g_log, "  unix: abstract %s -> host namespace\n",
-                    is_bind ? "bind" : "connect");
-        respond_continue(nfd, req);
-        return;
-    }
-    un.sun_path[sizeof(un.sun_path) - 1] = 0;
     char guest_abs[PATH_MAX];
-    normalize_guest(t->cwd, un.sun_path, guest_abs, sizeof(guest_abs));
+    if (un.sun_family != AF_UNIX) {
+        respond_continue(nfd, req);
+        return;
+    }
+    if (un.sun_path[0] == '\0') {
+        /* abstract name, bounded by addrlen, not NUL-terminated */
+        char name[sizeof(un.sun_path)];
+        size_t nlen = len > offsetof(struct sockaddr_un, sun_path) + 1
+            ? len - offsetof(struct sockaddr_un, sun_path) - 1 : 0;
+        if (nlen >= sizeof(name)) nlen = sizeof(name) - 1;
+        memcpy(name, un.sun_path + 1, nlen);
+        name[nlen] = 0;
+        int known = 0;
+        for (int i = 0; g_reserved_sockets[i]; i++)
+            if (!strcmp(name, g_reserved_sockets[i])) known = 1;
+        if (!known) {
+            fprintf(g_log, "  unix: abstract %s @%s -> host namespace\n",
+                    is_bind ? "bind" : "connect", name);
+            if (g_unix_log_count < 10) {
+                g_unix_log_count++;
+                fprintf(stderr,
+                        "skernel: unix %s fix68 pid=%d abstract @%s "
+                        "-> host namespace (unknown name)\n",
+                        is_bind ? "bind" : "connect", req->pid, name);
+            }
+            respond_continue(nfd, req);
+            return;
+        }
+        snprintf(guest_abs, sizeof(guest_abs), "/dev/socket/%s", name);
+        fprintf(stderr,
+                "skernel: unix %s fix68 pid=%d abstract @%s "
+                "translated to %s\n",
+                is_bind ? "bind" : "connect", req->pid, name,
+                guest_abs);
+    } else {
+        un.sun_path[sizeof(un.sun_path) - 1] = 0;
+        normalize_guest(t->cwd, un.sun_path, guest_abs,
+                        sizeof(guest_abs));
+    }
     int sfd = pidfd_getfd_from(t->tgid, (int)req->data.args[0]);
     if (sfd < 0) {
-        fprintf(g_log, "  unix: pidfd_getfd(%d,%d) for %s %s: %s\n",
-                t->tgid, (int)req->data.args[0],
-                is_bind ? "bind" : "connect", guest_abs,
+        fprintf(stderr,
+                "skernel: unix %s fix68 pid=%d %s pidfd_getfd "
+                "failed: %s\n",
+                is_bind ? "bind" : "connect", req->pid, guest_abs,
                 strerror(-sfd));
         respond(nfd, req, 0, sfd, 0);
         return;
@@ -7391,6 +7448,14 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
     fprintf(g_log, "  unix: %s(%s) -> abstract %s : %s\n",
             is_bind ? "bind" : "connect", guest_abs,
             hun.sun_path + 1, r == 0 ? "ok" : strerror(e));
+    if (!strncmp(guest_abs, "/dev/socket/", 12) &&
+        g_unix_log_count < 60) {
+        g_unix_log_count++;
+        fprintf(stderr,
+                "skernel: unix %s fix68 pid=%d %s -> abstract %s : %s\n",
+                is_bind ? "bind" : "connect", req->pid, guest_abs,
+                hun.sun_path + 1, r == 0 ? "ok" : strerror(e));
+    }
     if (r == 0) respond(nfd, req, 0, 0, 0);
     else respond(nfd, req, 0, -e, 0);
 }
@@ -8005,6 +8070,38 @@ static int supervise(int nfd, pid_t initial) {
                     respond(nfd, &req, 0, 0, 0);
                 }
             }
+        }
+        else if (nr == __NR_getsockopt &&
+                 req.data.args[1] == 1 /* SOL_SOCKET */ &&
+                 req.data.args[2] == 17 /* SO_PEERCRED */) {
+            /* fix68: peer identity lie, same class as fake uid 0.
+             * Real peercred is the host app uid; guest zygote's
+             * ZygoteConnection only accepts uid 0/system peers, so
+             * once system_server connects it would be dropped.
+             * Answer ucred {pid=1, uid=0, gid=0}. */
+            struct { int pid; unsigned uid, gid; } cred = { 1, 0, 0 };
+            static int peercred_logged;
+            if (!peercred_logged) {
+                peercred_logged = 1;
+                fprintf(stderr,
+                        "skernel: getsockopt SO_PEERCRED faked "
+                        "fix68 pid=%d -> uid=0\n", req.pid);
+            }
+            child_write(req.pid, req.data.args[3], &cred,
+                        sizeof(cred));
+            socklen_t clen = sizeof(cred);
+            child_write(req.pid, req.data.args[4], &clen,
+                        sizeof(clen));
+            respond(nfd, &req, 0, 0, 0);
+        }
+        else if (nr == __NR_accept4 || nr == __NR_accept) {
+            if ((int)req.data.args[0] == g_zygote_sock_fd ||
+                (int)req.data.args[0] == g_usap_sock_fd)
+                fprintf(stderr,
+                        "skernel: accept fix68 pid=%d on init "
+                        "socket fd=%d\n",
+                        req.pid, (int)req.data.args[0]);
+            respond_continue(nfd, &req);
         }
         else if (nr == __NR_connect)
             handle_unix_socket_op(nfd, &req, t, 0);

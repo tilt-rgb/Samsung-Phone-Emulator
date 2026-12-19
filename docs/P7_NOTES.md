@@ -1057,3 +1057,43 @@ fix66). p7-test P7-KEY grep fix67|set_sched_policy|
 set_cpuset_policy|CAPBSET|... Marker
 `p7-fix67-schedpolicy`, handler fix67. Own source only,
 no guest files in repo.
+
+## P7 fix68 zygote socket connect translation + peercred
+Fix67 log: specialization passed whole (set_sched_policy faked
+fix67 policy=-1, setresuid 1000), forkSystemServer forked
+(child 11889, parent Accepting), child entered system_server
+(ProcessState "uses 2M binder buffer") then looped
+"ZygoteProcess W Got error connecting to zygote, retrying.
+msg= Connection refused" until the 30s timeout (exit=137);
+P7-RESULT PASS kept. Proven: guest ZygoteProcess uses
+LocalSocketAddress("zygote", RESERVED) (framework dex <init>:
+"zygote"/"zygote_secondary"/"usap_pool_primary" all RESERVED),
+libcutils socket_local_client_connect builds filesystem path
+/dev/socket/zygote ("/dev/socket/" in guest libcutils), and
+handle_unix_socket_op already translated that to the abstract
+listener the supervisor has held since fix53 -- yet
+ECONNREFUSED is the errno for an ABSTRACT name with no
+listener (filesystem path with no listener is ENOENT, verified
+locally), so the connect never reached the translated
+listener: it either arrived as an abstract name (old code
+respond_continue into the HOST abstract namespace, where
+"zygote" has no listener) or sockaddr read failed (old code
+respond_continue onto the HOST /dev/socket/zygote). The fix67
+log could not show which: unix lines went to g_log (a file on
+device), not stderr. Fix68 supervisor: abstract connect/bind
+for known reserved names (zygote, zygote_secondary,
+usap_pool_primary/secondary, webview_zygote, logdw/logdwr,
+property_service, heapprofd) translated to /dev/socket/<name>
+guest listener; sockaddr-read failure answers ECONNREFUSED
+instead of leaking to host; every /dev/socket connect/bind
+result logged to stderr "unix connect fix68 pid= ... : ok/err"
+(capped 60); init-socket listen backlog 8 -> 128; accept on
+fd190/191 logged stderr fix68. Next wall anticipated (named,
+same identity-lie class): guest zygote ZygoteConnection only
+accepts peer uid 0/system, real SO_PEERCRED is the host app
+uid, so getsockopt(SO_PEERCRED) now answers ucred
+{pid=1,uid=0,gid=0} logged once fix68. Handler logs bumped
+fix67 -> fix68, p7-test P7-KEY grep fix68|ZygoteProcess|
+unix connect|SO_PEERCRED|accept fix68|... Marker
+`p7-fix68-zygotesock`, handler fix68. Own source only, no
+guest files in repo.
