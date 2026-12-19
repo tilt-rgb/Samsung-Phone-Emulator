@@ -665,3 +665,21 @@ app/build.sh now refuses a glibc SKERNEL_BIN (strings check
 for "Fatal glibc error") so this cannot recur silently.
 Marker `p7-fix46-musl`, handler fix46. Rootfs contents
 only, no guest files in repo.
+
+## P7 fix47 hwui dummy RefBase shape
+Fix46 log: hwui stub registered 79 classes/918 methods,
+app-crash timeout124, zygote/zygote-ss SIGSEGV139 after
+SemAffinityControl register, pc-off=0x8fa4 lr-off=0x8f94 in
+libandroid_runtime (vaddr 0xebfa4/0xebf94), insn
+ldr x16,[x8,#8] with x8 null. Cause proven by disassembly:
+pc is VirtualRefBasePtr.nDecStrong (method table at
+0x24b8a8: nIncStrong=0xebf50, nDecStrong=0xebf74); it
+decStrong's the native ptr (refcount at +8) and on old==1
+calls vtable[1]. The hwui stub dummy objects were zeroed
+arena, so a Bitmap dummy wrapped in VirtualRefBasePtr got
+refcount 0->1 on incStrong and crashed on decStrong with
+null vtable. Fix42 reached preloadDrawables because the old
+asm A* stubs returned 0. Fix47: dummy_obj now writes a
+no-op vtable and a large RefBase strong count (0x10000000).
+Marker `p7-fix47-refbase`, handler fix47. Rootfs contents
+only, no guest files in repo.

@@ -63,15 +63,34 @@ void* memcpy(void* d, const void* s, unsigned long n) {
     return d;
 }
 
-/* --- dummy native objects: zeroed arena, never freed --- */
+/* --- dummy native objects: arena, never freed ---
+ * Must look like a RefBase: Java wraps Bitmap etc. in
+ * VirtualRefBasePtr, which incStrong/decStrong's the native ptr
+ * (refcount at +8; on old==1 it calls vtable[1], the deleting
+ * destructor). A zeroed dummy crashes there (fix46: nDecStrong
+ * in libandroid_runtime, vtable null). So: vtable of no-ops and
+ * a refcount that never reaches 1. */
+static void noop_finalizer(void* p) { (void)p; }
+static void* dummy_vtable[16] = {
+    (void*)noop_finalizer, (void*)noop_finalizer,
+    (void*)noop_finalizer, (void*)noop_finalizer,
+    (void*)noop_finalizer, (void*)noop_finalizer,
+    (void*)noop_finalizer, (void*)noop_finalizer,
+    (void*)noop_finalizer, (void*)noop_finalizer,
+    (void*)noop_finalizer, (void*)noop_finalizer,
+    (void*)noop_finalizer, (void*)noop_finalizer,
+    (void*)noop_finalizer, (void*)noop_finalizer,
+};
 static char dummy_arena[1 << 20];
 static long dummy_off;
 static void* dummy_obj(void) {
     long off = __atomic_fetch_add(&dummy_off, 256, __ATOMIC_RELAXED);
-    if (off + 256 > (long)sizeof(dummy_arena)) return dummy_arena;
-    return dummy_arena + off;
+    if (off + 256 > (long)sizeof(dummy_arena)) off = 0;
+    void** obj = (void**)(dummy_arena + off);
+    obj[0] = dummy_vtable;
+    obj[1] = (void*)(long)0x10000000; /* RefBase strong count */
+    return obj;
 }
-static void noop_finalizer(void* p) { (void)p; }
 
 /* --- generic native implementations (extra args ignored) --- */
 static void ret_void(void) {}
