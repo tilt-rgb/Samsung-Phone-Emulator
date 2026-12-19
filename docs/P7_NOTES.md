@@ -368,3 +368,8 @@ Fix23 verbose silent, SIGSEGV after SemAffinityControl
 (second-last register; then jni_common/PerfLog/ReliableWrite).
 Fix24 also tries --zygote --start-system-server.
 Marker `p7-fix24-zygote`.
+
+## P7 fix25 libadbconnection stub
+Fix24 zygote abort: ART plugin libadbconnection.so not
+found. Fix25 adds empty stub .so to rootfs system/lib64.
+Marker `p7-fix25-adbconn`.
