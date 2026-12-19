@@ -7227,7 +7227,7 @@ static int make_init_socket(const char *guest_path) {
     }
     close(s);
     fprintf(stderr,
-            "skernel: init socket %s fd=%d abstract=%s fix70 backlog=128\n",
+            "skernel: init socket %s fd=%d abstract=%s fix71 backlog=128\n",
             guest_path, hi, un.sun_path + 1);
     return hi;
 }
@@ -7381,7 +7381,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
     if (len < sizeof(sa_family_t) ||
         child_read(req->pid, req->data.args[1], &un, len) < 0) {
         fprintf(stderr,
-                "skernel: unix %s fix70 pid=%d sockaddr read failed "
+                "skernel: unix %s fix71 pid=%d sockaddr read failed "
                 "len=%zu -> ECONNREFUSED (not leaked to host)\n",
                 is_bind ? "bind" : "connect", req->pid, len);
         respond(nfd, req, 0, -ECONNREFUSED, 0);
@@ -7409,7 +7409,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
             if (g_unix_log_count < 10) {
                 g_unix_log_count++;
                 fprintf(stderr,
-                        "skernel: unix %s fix70 pid=%d abstract @%s "
+                        "skernel: unix %s fix71 pid=%d abstract @%s "
                         "-> host namespace (unknown name)\n",
                         is_bind ? "bind" : "connect", req->pid, name);
             }
@@ -7418,7 +7418,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
         }
         snprintf(guest_abs, sizeof(guest_abs), "/dev/socket/%s", name);
         fprintf(stderr,
-                "skernel: unix %s fix70 pid=%d abstract @%s "
+                "skernel: unix %s fix71 pid=%d abstract @%s "
                 "translated to %s\n",
                 is_bind ? "bind" : "connect", req->pid, name,
                 guest_abs);
@@ -7427,7 +7427,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
         normalize_guest(t->cwd, un.sun_path, guest_abs,
                         sizeof(guest_abs));
     }
-    /* fix70: guest is zygote64_32 (ro.zygote=zygote64_32,
+    /* fix71: guest is zygote64_32 (ro.zygote=zygote64_32,
      * abilist32 non-empty). ZygoteInit.handleSystemServerProcess
      * in the system_server child calls hasSecondZygote(abiList64)
      * (ro.product.cpu.abilist != "arm64-v8a" -> true) then
@@ -7455,7 +7455,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
     int sfd = pidfd_getfd_from(t->tgid, (int)req->data.args[0]);
     if (sfd < 0) {
         fprintf(stderr,
-                "skernel: unix %s fix70 pid=%d %s pidfd_getfd "
+                "skernel: unix %s fix71 pid=%d %s pidfd_getfd "
                 "failed: %s\n",
                 is_bind ? "bind" : "connect", req->pid, guest_abs,
                 strerror(-sfd));
@@ -7477,10 +7477,10 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
         g_unix_log_count < 60) {
         g_unix_log_count++;
         fprintf(stderr,
-                "skernel: unix %s fix70 pid=%d %s -> abstract %s : %s%s\n",
+                "skernel: unix %s fix71 pid=%d %s -> abstract %s : %s%s\n",
                 is_bind ? "bind" : "connect", req->pid, guest_abs,
                 hun.sun_path + 1, r == 0 ? "ok" : strerror(e),
-                alias ? " (alias fix70)" : "");
+                alias ? " (alias fix71)" : "");
     }
     if (r == 0) respond(nfd, req, 0, 0, 0);
     else respond(nfd, req, 0, -e, 0);
@@ -8100,18 +8100,21 @@ static int supervise(int nfd, pid_t initial) {
         else if (nr == __NR_getsockopt &&
                  req.data.args[1] == 1 /* SOL_SOCKET */ &&
                  req.data.args[2] == 17 /* SO_PEERCRED */) {
-            /* fix68: peer identity lie, same class as fake uid 0.
-             * Real peercred is the host app uid; guest zygote's
-             * ZygoteConnection only accepts uid 0/system peers, so
-             * once system_server connects it would be dropped.
-             * Answer ucred {pid=1, uid=0, gid=0}. */
-            struct { int pid; unsigned uid, gid; } cred = { 1, 0, 0 };
+            /* fix68/71: peer identity lie. Real peercred is the
+             * host app uid. fix70 log PROVED the criterion:
+             * fake uid=0 was read (this log line fired) and
+             * ZygoteConnection.<init>:97 still threw
+             * ZygoteSecurityException "Only system UID is allowed"
+             * -- it accepts uid==1000 (SYSTEM_UID) only, root is
+             * rejected. Answer ucred {pid=1, uid=1000, gid=1000}. */
+            struct { int pid; unsigned uid, gid; } cred =
+                { 1, 1000, 1000 };
             static int peercred_logged;
             if (!peercred_logged) {
                 peercred_logged = 1;
                 fprintf(stderr,
                         "skernel: getsockopt SO_PEERCRED faked "
-                        "fix70 pid=%d -> uid=0\n", req.pid);
+                        "fix71 pid=%d -> uid=1000\n", req.pid);
             }
             child_write(req.pid, req.data.args[3], &cred,
                         sizeof(cred));
@@ -8124,7 +8127,7 @@ static int supervise(int nfd, pid_t initial) {
             if ((int)req.data.args[0] == g_zygote_sock_fd ||
                 (int)req.data.args[0] == g_usap_sock_fd)
                 fprintf(stderr,
-                        "skernel: accept fix70 pid=%d on init "
+                        "skernel: accept fix71 pid=%d on init "
                         "socket fd=%d\n",
                         req.pid, (int)req.data.args[0]);
             respond_continue(nfd, &req);
@@ -8581,6 +8584,36 @@ static void props_init(void) {
         }
         fprintf(stderr, "skernel: abilist64=%s\n",
                 prop_get("ro.product.cpu.abilist64") ?: "(null)");
+    }
+    /* fix71: host Edge 70 is 64-bit only (Mason's reminder) --
+     * guest must see a 64-only device. Guest build.prop says
+     * ro.zygote=zygote64_32 + abilist32=armeabi-v7a,armeabi,
+     * which made system_server waitForSecondaryZygote (fix70
+     * alias kept as defense). Force 64-only props, canonical
+     * and per-partition, so hasSecondZygote=false. */
+    {
+        const char *parts[] = { "", "system.", "vendor.", "odm.",
+                                "product.", "system_ext." };
+        for (size_t pi = 0; pi < sizeof(parts)/sizeof(parts[0]);
+             pi++) {
+            char key[128];
+            snprintf(key, sizeof(key), "ro.%sproduct.cpu.abilist",
+                     parts[pi]);
+            prop_set(key, "arm64-v8a", 1);
+            snprintf(key, sizeof(key),
+                     "ro.%sproduct.cpu.abilist32", parts[pi]);
+            prop_set(key, "", 1);
+            snprintf(key, sizeof(key),
+                     "ro.%sproduct.cpu.abilist64", parts[pi]);
+            prop_set(key, "arm64-v8a", 1);
+        }
+        prop_set("ro.zygote", "zygote64", 1);
+        fprintf(stderr,
+                "skernel: 64-only props fix71 ro.zygote=%s "
+                "abilist=%s abilist32='%s'\n",
+                prop_get("ro.zygote"),
+                prop_get("ro.product.cpu.abilist"),
+                prop_get("ro.product.cpu.abilist32"));
     }
     if (!prop_get("ro.build.fingerprint")) {
         const char *v = prop_get("ro.system.build.fingerprint");

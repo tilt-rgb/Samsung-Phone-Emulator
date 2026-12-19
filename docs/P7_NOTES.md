@@ -1152,3 +1152,27 @@ Preload only log bump, rebuilt clang -fno-builtin
 exports identical. p7-test P7-KEY fix70. Marker
 `p7-fix70-zygotealias`, handler fix70. Own source only,
 no guest files in repo.
+
+## P7 fix71 SO_PEERCRED uid=1000 + 64-only guest props
+Fix70 log: alias worked (connect zygote_secondary -> zygote
+ok alias fix70, accept fix70 fd190, SO_PEERCRED faked fix70
+uid=0), system_server child entered (ProcessState 2M binder),
+but parent zygote died: ZygoteSecurityException "Only system
+UID is allowed to connect to Zygote" at
+ZygoteConnection.<init>:97. Criterion PROVEN by that log:
+fake uid=0 was read and still rejected -- only uid==1000
+(SYSTEM_UID) passes, root does not. Fix71 supervisor answers
+SO_PEERCRED {pid=1, uid=1000, gid=1000}. Second front, per
+Mason's reminder that the Edge 70 host is 64-bit only: guest
+props forced 64-only in props_init (ro.zygote=zygote64,
+ro.product.cpu.abilist=arm64-v8a, abilist32 empty,
+abilist64=arm64-v8a, canonical + system/vendor/odm/product/
+system_ext variants), logged "64-only props fix71", so
+hasSecondZygote=false and system_server no longer waits for
+a secondary; fix70 secondary connect alias kept as defense.
+Preload only log bump, rebuilt clang -fno-builtin (fix69
+lesson), memset disasm = byte loop, no self-call, SONAME ok.
+Supervisor musl recompiled, no glibc. p7-test P7-KEY fix71
+(+64-only, ZygoteSecurityException). Marker
+`p7-fix71-64only`, handler fix71. Own source only, no guest
+files in repo.
