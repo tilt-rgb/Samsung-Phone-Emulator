@@ -6187,8 +6187,9 @@ static void handle_openat(int nfd, struct seccomp_notif *req,
         strstr(guest_abs, "chameleon") || strstr(guest_abs, "/data/system/b2b") ||
         strstr(guest_abs, "/sys/class/lcd") ||
         strstr(guest_abs, "/sys/class/sec") ||
-        strstr(guest_abs, "allocator"))
-        fprintf(stderr, "skernel: hal-open %s -> %s\n", guest_abs,
+        strstr(guest_abs, "allocator") || strstr(guest_abs, ".jar") ||
+        strstr(guest_abs, ".dex") || strstr(guest_abs, ".dm"))
+        fprintf(stderr, "skernel: hal-open pid=%d %s -> %s\n", req->pid, guest_abs,
                 fd < 0 ? strerror(saved) : "ok");
     if (fd < 0) {
         respond(nfd, req, 0, -saved, 0);

@@ -315,3 +315,10 @@ Marker `p7-fix15-dalvikvm-runtimeinit`.
 KillApplicationHandler stack visible, head of err cut by
 tail -12. Fix16 captures head30+tail30 of dalvikvm-ri err.
 Marker `p7-fix16-ri-head`.
+
+## P7 fix17 jar-open instrumentation
+Fix16 dalvikvm RuntimeInit failure is missing JNI natives
+(expected under dalvikvm), not the NCDFE. Supervisor now
+mirrors .jar/.dex/.dm opens with pid to stderr so the log
+shows exactly which jars app_process opens. Marker
+`p7-fix17-jar-open`.
