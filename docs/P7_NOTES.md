@@ -1746,3 +1746,36 @@ fix76-86 (tar rootfs/ prefix 949 entries, placeholder +
 stored injection, zipalign ok, v2/v3 same cert,
 resources.arsc stored, tar listing inside final APK +
 extraction check ok). Own source only.
+
+## fix88: fd record table capacity, tombstones never evicted
+Device log fix87: REGRESSION -- zygote-ss aborted in the zygote
+parent inside nativeForkSystemServer (exit 134, never entered
+system_server); app-crash binder ENOTTY was pre-existing (same
+in fix86 log). No "pread fix87" line in the log: the pread
+emulation never fired, so it was not the regression. Cause:
+MAX_TRACEE_FDS was 64 and zygote preload opens 68+ bootclasspath
+jars plus libs, closes leaving tombstone records; fix87 evicted
+tombstones when the table filled. Tombstones are load-bearing
+(fix59): forkSystemServer's FileDescriptorInfo scan fstats stale
+fdsan fds, and only the tombstone record makes fstat/readlink
+answer /dev/null instead of EBADF -> "Unable to stat" abort.
+Fix86 dropped new records when full and preserved tombstones,
+which is why it reached AMS. Fix: capacity 64 -> 320, record
+paths shrunk to 384B (orig only stored for .apk), tombstones
+never evicted; a binder/selinux record is never dropped (dropped
+binder record -> ioctl CONTINUE -> ENOTTY "Inappropriate ioctl
+for device" on the eventfd) -- make room by evicting a plain
+NORMAL record, and log once if a NORMAL record is ever dropped.
+Pread emulation narrowed to framework-res.apk only (the only
+proven case, PowerProfile) with capped stderr logging, keeping
+the resurrect-from-rootfs path. Marker p7-fix88-fdrecords, log
+bump fix88. Host regression: x86_64 supervisor + binder_test
+BINDER_TEST PASSED (36 ok). Supervisor musl static-pie 357000B
+no glibc; preload clang -fno-builtin -mno-outline-atomics,
+memset byte loop no self-call in disasm, 39 exports identical
+to fix87, no DT_NEEDED. Packaging as fix76-87 (tar rootfs/
+prefix 949 entries, placeholder + stored injection, zipalign
+ok, v2/v3 same cert 2e75d2f5..., resources.arsc stored, tar
+listing inside final APK + extraction check ok: marker,
+p7-test fix88, crash fix88 strings, framework-res 42772693B).
+Own source only.

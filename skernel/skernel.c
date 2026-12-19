@@ -1718,7 +1718,18 @@ static void respond_continue(int nfd, struct seccomp_notif *req) {
 
 /* Per-tracee state: guest cwd/exe and fd->guest-path for dirfd ops.
  * req.pid from seccomp-notify is a TID; tgid is the process. */
-#define MAX_TRACEE_FDS 64
+/* fix88: 64 records overflowed during zygote preload (68+
+ * bootclasspath jars + libs, closes leave tombstones). fix87
+ * evicted tombstones when full, but tombstones are load-bearing:
+ * forkSystemServer's FileDescriptorInfo scan fstats stale fdsan
+ * fds and only the tombstone record makes that answer instead
+ * of EBADF -> "Unable to stat" abort in the zygote parent
+ * (fix87 device log: abort in nativeForkSystemServer, zygote-ss
+ * exit 134, never entered system_server). Capacity up, record
+ * paths shrunk (guest paths are short), tombstones never
+ * evicted. */
+#define MAX_TRACEE_FDS 320
+#define FD_PATH_MAX 384
 enum fd_kind { FDK_NORMAL, FDK_BINDER, FDK_SELINUX_ACCESS,
                FDK_SELINUX_CONTEXT, FDK_TOMBSTONE };
 struct tracee {
@@ -1728,11 +1739,12 @@ struct tracee {
     char cwd[PATH_MAX];
     char exe[PATH_MAX];
     struct { int fd; int kind; int domain; int nonblock;
-             char path[PATH_MAX];
+             char path[FD_PATH_MAX];
              /* fix87: original guest path, kept across tombstone
               * (path becomes /dev/null) so a pread on a dead
-              * AssetManager fd can be served from the rootfs file. */
-             char orig[PATH_MAX];
+              * AssetManager fd can be served from the rootfs file.
+              * fix88: only stored for .apk paths. */
+             char orig[FD_PATH_MAX];
              char selinux_resp[256]; } fds[MAX_TRACEE_FDS];
     int nfds;
     struct tracee *next;
@@ -1830,12 +1842,16 @@ static void tracee_record_fd_kind(struct tracee *t, int fd,
      * a stale sibling record for the same fd number (closed and
      * reused) must not shadow the new one in fd_path searches. */
     tracee_forget_fd(t, fd);
-    if (t->nfds >= MAX_TRACEE_FDS) {
-        /* fix87: evict a tombstone instead of silently dropping
-         * the new record (zygote opens enough files that the
-         * framework-res record could be the one dropped). */
+    if (t->nfds >= MAX_TRACEE_FDS && kind != FDK_NORMAL) {
+        /* fix88: NEVER evict a tombstone (fix87 regression: the
+         * forkSystemServer fd scan needs tombstone records to
+         * answer fstat/readlink for stale fdsan fds). A binder/
+         * selinux record must never be dropped either (dropped
+         * binder record -> ioctl CONTINUE -> ENOTTY on the
+         * eventfd, "Inappropriate ioctl for device"), so make
+         * room by evicting a plain NORMAL record instead. */
         for (int i = 0; i < t->nfds; i++)
-            if (t->fds[i].kind == FDK_TOMBSTONE) {
+            if (t->fds[i].kind == FDK_NORMAL) {
                 t->fds[i] = t->fds[--t->nfds];
                 break;
             }
@@ -1846,9 +1862,22 @@ static void tracee_record_fd_kind(struct tracee *t, int fd,
         t->fds[t->nfds].domain = domain;
         t->fds[t->nfds].nonblock = 0;
         t->fds[t->nfds].selinux_resp[0] = 0;
-        snprintf(t->fds[t->nfds].path, PATH_MAX, "%s", guest);
-        snprintf(t->fds[t->nfds].orig, PATH_MAX, "%s", guest);
+        snprintf(t->fds[t->nfds].path, FD_PATH_MAX, "%s", guest);
+        /* orig only matters for the framework-res pread path */
+        size_t gl = strlen(guest);
+        if (gl >= 4 && !strcmp(guest + gl - 4, ".apk"))
+            snprintf(t->fds[t->nfds].orig, FD_PATH_MAX, "%s", guest);
+        else
+            t->fds[t->nfds].orig[0] = 0;
         t->nfds++;
+    } else {
+        static int warned;
+        if (!warned) {
+            warned = 1;
+            fprintf(stderr, "skernel: fd record table full fix88 "
+                    "pid=%d fd=%d kind=%d path=%s dropped\n",
+                    t->tgid, fd, kind, guest);
+        }
     }
 }
 static const char *tracee_fd_path(struct tracee *t, int fd) {
@@ -1860,7 +1889,7 @@ static const char *tracee_fd_path(struct tracee *t, int fd) {
     }
     return NULL;
 }
-/* fix87: original guest path even after tombstone. */
+/* fix88: original guest path even after tombstone. */
 static const char *tracee_fd_orig(struct tracee *t, int fd) {
     for (struct tracee *s = g_tracees; s; s = s->next) {
         if (s->tgid != t->tgid) continue;
@@ -1960,7 +1989,7 @@ static void tracee_tombstone_fd(struct tracee *t, int fd) {
                             "record=%s -> tombstone /dev/null\n",
                             t->tgid, s->fds[i].path);
                 s->fds[i].kind = FDK_TOMBSTONE;
-                snprintf(s->fds[i].path, PATH_MAX, "/dev/null");
+                snprintf(s->fds[i].path, FD_PATH_MAX, "/dev/null");
                 found = 1;
             }
     }
@@ -1975,7 +2004,7 @@ static void tracee_tombstone_fd_range(struct tracee *t, unsigned first,
                 (unsigned)s->fds[i].fd <= last &&
                 s->fds[i].kind == FDK_NORMAL) {
                 s->fds[i].kind = FDK_TOMBSTONE;
-                snprintf(s->fds[i].path, PATH_MAX, "/dev/null");
+                snprintf(s->fds[i].path, FD_PATH_MAX, "/dev/null");
             }
     }
 }
@@ -2625,7 +2654,7 @@ struct bnode {
     int virt; /* 0 = guest node; else supervisor virtual service kind
                  (VIRT_* below, P4b SurfaceFlinger subset) */
     int strong_total, weak_total;
-    int registry_refs; /* fix87: supervisor-registry strong+weak
+    int registry_refs; /* fix88: supervisor-registry strong+weak
                           refs (addService / notification callback),
                           like the real servicemanager's handle */
     struct bnode *next;
@@ -2799,7 +2828,7 @@ static struct bnode *bnode_get(pid_t owner, int domain, uint64_t ptr,
          * [cookie_vtable-24] (fault -24, libbinder+0x7dbb0).
          * A different cookie is a different object: fall through
          * and create a fresh node; old handles keep the old id. */
-        fprintf(stderr, "binder: node ptr reuse fix87 owner=%d "
+        fprintf(stderr, "binder: node ptr reuse fix88 owner=%d "
                 "domain=%d ptr=%#llx old_cookie=%#llx "
                 "new_cookie=%#llx old_node=%lld\n",
                 owner, domain, (unsigned long long)ptr,
@@ -3250,7 +3279,7 @@ static void binder_transform_parcel(int nfd, struct bwaiter *w,
                 continue;
             }
             if (node->owner == to->tgid) {
-                fprintf(stderr, "binder: handle back to owner fix87 "
+                fprintf(stderr, "binder: handle back to owner fix88 "
                         "node=%lld owner=%d ptr=%#llx cookie=%#llx\n",
                         (long long)node->id, node->owner,
                         (unsigned long long)node->ptr,
@@ -3625,7 +3654,7 @@ static void parcel_wr_fd(struct parcel_wr *w, int install_idx) {
     parcel_wr_bytes(w, &o, sizeof(o));
 }
 
-/* fix87: the supervisor registry must hold a strong+weak ref on
+/* fix88: the supervisor registry must hold a strong+weak ref on
  * every node it stores, exactly like the real servicemanager's
  * handle does through the kernel (BR_INCREFS+BR_ACQUIRE to the
  * owner at addService, BR_RELEASE+BR_DECREFS when the last ref
@@ -3647,7 +3676,7 @@ static void bnode_registry_acquire(int nfd, struct bnode *node) {
     node->strong_total++;
     node->weak_total++;
     struct bproc *owner = bproc_get(node->owner, node->domain, 0);
-    fprintf(stderr, "binder: registry acquire fix87 node=%lld "
+    fprintf(stderr, "binder: registry acquire fix88 node=%lld "
             "owner=%d refs=%d cookie_nonzero=%d ptr_eq_cookie=%d\n",
             (long long)node->id, node->owner, node->registry_refs,
             node->cookie != 0, node->ptr == node->cookie);
@@ -3668,7 +3697,7 @@ static void bnode_registry_release(int nfd, struct bnode *node) {
     int prev_weak = node->weak_total;
     node->strong_total--;
     node->weak_total--;
-    fprintf(stderr, "binder: registry release fix87 node=%lld "
+    fprintf(stderr, "binder: registry release fix88 node=%lld "
             "owner=%d refs=%d strong_total=%d weak_total=%d\n",
             (long long)node->id, node->owner, node->registry_refs,
             node->strong_total, node->weak_total);
@@ -3721,7 +3750,7 @@ static void binder_registry_txn(int nfd, struct bproc *from,
                 txn->code == 1 ? "get" : "check", name,
                 node ? "found" : "null");
         if (node)
-            fprintf(stderr, "binder: %sService(%s) fix87 node=%lld "
+            fprintf(stderr, "binder: %sService(%s) fix88 node=%lld "
                     "owner=%d ptr=%#llx cookie=%#llx\n",
                     txn->code == 1 ? "get" : "check", name,
                     (long long)node->id, node->owner,
@@ -3755,7 +3784,7 @@ static void binder_registry_txn(int nfd, struct bproc *from,
                 g_bservices = s;
             }
             if (s->node != node->id) {
-                /* fix87: registry ref moves to the new node */
+                /* fix88: registry ref moves to the new node */
                 struct bnode *old = bnode_by_id(s->node);
                 bnode_registry_acquire(nfd, node);
                 if (old) bnode_registry_release(nfd, old);
@@ -3763,7 +3792,7 @@ static void binder_registry_txn(int nfd, struct bproc *from,
             }
             fprintf(g_log, "  binder: addService(%s) owner %d\n", name,
                     node->owner);
-            fprintf(stderr, "binder: addService(%s) fix87 node=%lld "
+            fprintf(stderr, "binder: addService(%s) fix88 node=%lld "
                     "owner=%d ptr=%#llx cookie=%#llx\n", name,
                     (long long)node->id, node->owner,
                     (unsigned long long)node->ptr,
@@ -3831,7 +3860,7 @@ static void binder_registry_txn(int nfd, struct bproc *from,
             }
         }
         if (txn->code == 6 && node) {
-            /* fix87: unregister drops the callback + registry ref
+            /* fix88: unregister drops the callback + registry ref
              * (previously the callback entry leaked forever) */
             struct bcallback **cpp = &g_bcallbacks;
             while (*cpp) {
@@ -3852,7 +3881,7 @@ static void binder_registry_txn(int nfd, struct bproc *from,
             cb->node = node->id;
             cb->next = g_bcallbacks;
             g_bcallbacks = cb;
-            /* fix87: servicemanager holds the callback binder */
+            /* fix88: servicemanager holds the callback binder */
             bnode_registry_acquire(nfd, node);
             /* if already registered, fire immediately */
             struct bservice *s = bservice_find(name);
@@ -3895,7 +3924,7 @@ static void binder_registry_txn(int nfd, struct bproc *from,
             struct bservice **pp = &g_bservices;
             while (*pp && *pp != s) pp = &(*pp)->next;
             if (*pp) *pp = s->next;
-            /* fix87: drop the registry ref with the entry */
+            /* fix88: drop the registry ref with the entry */
             bnode_registry_release(nfd, bnode_by_id(s->node));
             free(s);
             removed = 1;
@@ -5069,14 +5098,14 @@ static void binder_virt_txn(int nfd, struct bproc *from,
                 int32_t total = (int32_t)(w.size - start);
                 memcpy(w.data + start, &total, 4);
             }
-            fprintf(stderr, "apex: get%sPackages fix87 -> 4 "
+            fprintf(stderr, "apex: get%sPackages fix88 -> 4 "
                     "rootfs APEX\n",
                     txn->code == 7 ? "Active" : "All");
         } else if (txn->code == 4) {
             parcel_wr_i32(&w, 0); /* getSessions: empty array */
-            fprintf(stderr, "apex: getSessions fix87 -> empty\n");
+            fprintf(stderr, "apex: getSessions fix88 -> empty\n");
         } else {
-            fprintf(stderr, "apex: IApexService code %u fix87 "
+            fprintf(stderr, "apex: IApexService code %u fix88 "
                     "ok reply\n", txn->code);
         }
     } else if (node->virt == VIRT_SF &&
@@ -7472,7 +7501,7 @@ static int make_init_socket(const char *guest_path) {
     }
     close(s);
     fprintf(stderr,
-            "skernel: init socket %s fd=%d abstract=%s fix87 backlog=128\n",
+            "skernel: init socket %s fd=%d abstract=%s fix88 backlog=128\n",
             guest_path, hi, un.sun_path + 1);
     return hi;
 }
@@ -7626,7 +7655,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
     if (len < sizeof(sa_family_t) ||
         child_read(req->pid, req->data.args[1], &un, len) < 0) {
         fprintf(stderr,
-                "skernel: unix %s fix87 pid=%d sockaddr read failed "
+                "skernel: unix %s fix88 pid=%d sockaddr read failed "
                 "len=%zu -> ECONNREFUSED (not leaked to host)\n",
                 is_bind ? "bind" : "connect", req->pid, len);
         respond(nfd, req, 0, -ECONNREFUSED, 0);
@@ -7654,7 +7683,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
             if (g_unix_log_count < 10) {
                 g_unix_log_count++;
                 fprintf(stderr,
-                        "skernel: unix %s fix87 pid=%d abstract @%s "
+                        "skernel: unix %s fix88 pid=%d abstract @%s "
                         "-> host namespace (unknown name)\n",
                         is_bind ? "bind" : "connect", req->pid, name);
             }
@@ -7663,7 +7692,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
         }
         snprintf(guest_abs, sizeof(guest_abs), "/dev/socket/%s", name);
         fprintf(stderr,
-                "skernel: unix %s fix87 pid=%d abstract @%s "
+                "skernel: unix %s fix88 pid=%d abstract @%s "
                 "translated to %s\n",
                 is_bind ? "bind" : "connect", req->pid, name,
                 guest_abs);
@@ -7700,7 +7729,7 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
     int sfd = pidfd_getfd_from(t->tgid, (int)req->data.args[0]);
     if (sfd < 0) {
         fprintf(stderr,
-                "skernel: unix %s fix87 pid=%d %s pidfd_getfd "
+                "skernel: unix %s fix88 pid=%d %s pidfd_getfd "
                 "failed: %s\n",
                 is_bind ? "bind" : "connect", req->pid, guest_abs,
                 strerror(-sfd));
@@ -7722,10 +7751,10 @@ static void handle_unix_socket_op(int nfd, struct seccomp_notif *req,
         g_unix_log_count < 60) {
         g_unix_log_count++;
         fprintf(stderr,
-                "skernel: unix %s fix87 pid=%d %s -> abstract %s : %s%s\n",
+                "skernel: unix %s fix88 pid=%d %s -> abstract %s : %s%s\n",
                 is_bind ? "bind" : "connect", req->pid, guest_abs,
                 hun.sun_path + 1, r == 0 ? "ok" : strerror(e),
-                alias ? " (alias fix87)" : "");
+                alias ? " (alias fix88)" : "");
     }
     if (r == 0) respond(nfd, req, 0, 0, 0);
     else respond(nfd, req, 0, -e, 0);
@@ -8021,7 +8050,7 @@ static int supervise(int nfd, pid_t initial) {
             }
         }
         else if (nr == __NR_pread64) {
-            /* fix87: AMS ctor died PowerProfile -> getXml(
+            /* fix88: AMS ctor died PowerProfile -> getXml(
              * 0x1170079) NotFoundException res/xml/
              * power_profile.xml, with ziparchive "failed to
              * read at offset 41045227" -- exactly that entry's
@@ -8031,15 +8060,22 @@ static int supervise(int nfd, pid_t initial) {
              * So the AssetManager zip fd read failed (dead fd
              * after forkSystemServer specialization is the
              * prime suspect; arsc is mmap'd so values resolve,
-             * xml assets need pread). Emulate pread64 for .apk
-             * fds in the supervisor, log result/errno, and if
-             * the guest fd is dead serve from the rootfs file
-             * named by the fd record (orig survives tombstone). */
+             * xml assets need pread). Emulate pread64 in the
+             * supervisor and if the guest fd is dead serve from
+             * the rootfs file named by the fd record (orig
+             * survives tombstone). fix88: narrowed to
+             * framework-res.apk only -- the only proven case --
+             * so no other fd's pread is ever touched, and the
+             * stderr log is capped (per-call logging stalls the
+             * guest, fix58). Note fix87's regression was NOT
+             * this handler (it never fired in the device log:
+             * no "pread fix87" line); it was tombstone eviction
+             * in the fd record table, see MAX_TRACEE_FDS. */
             const char *orig = tracee_fd_orig(t,
                                               (int)req.data.args[0]);
             size_t plen = orig ? strlen(orig) : 0;
-            if (!orig || plen < 4 ||
-                strcmp(orig + plen - 4, ".apk")) {
+            if (!orig || plen < 18 ||
+                strcmp(orig + plen - 18, "/framework-res.apk")) {
                 respond_continue(nfd, &req);
             } else {
                 size_t count = (size_t)req.data.args[2];
@@ -8069,12 +8105,16 @@ static int supervise(int nfd, pid_t initial) {
                         }
                     }
                 }
-                fprintf(stderr,
-                        "skernel: pread fix87 pid=%d fd=%d %s "
-                        "off=%lld count=%zu -> %zd errno=%d "
-                        "resurrect=%d\n",
-                        t->tgid, (int)req.data.args[0], orig,
-                        (long long)off, count, n, err, resurrect);
+                static int pread_logs;
+                if (pread_logs < 20 || n < 0 || resurrect) {
+                    pread_logs++;
+                    fprintf(stderr,
+                            "skernel: pread fix88 pid=%d fd=%d %s "
+                            "off=%lld count=%zu -> %zd errno=%d "
+                            "resurrect=%d\n",
+                            t->tgid, (int)req.data.args[0], orig,
+                            (long long)off, count, n, err, resurrect);
+                }
                 if (n < 0)
                     respond(nfd, &req, 0, -err, 0);
                 else if (n > 0 &&
@@ -8348,7 +8388,7 @@ static int supervise(int nfd, pid_t initial) {
             if (kind != FDK_BINDER) {
                 respond_continue(nfd, &req);
             } else if (req.data.args[1] > BINDER_MMAP_SIZE) {
-                fprintf(stderr, "skernel: binder mmap fix87 pid=%d "
+                fprintf(stderr, "skernel: binder mmap fix88 pid=%d "
                         "%llu bytes domain %d -> -EINVAL (over slot)\n",
                         req.pid,
                         (unsigned long long)req.data.args[1], domain);
@@ -8370,7 +8410,7 @@ static int supervise(int nfd, pid_t initial) {
                 static int binder_mmap_logged;
                 if (binder_mmap_logged < 20) {
                     binder_mmap_logged++;
-                    fprintf(stderr, "skernel: binder mmap fix87 "
+                    fprintf(stderr, "skernel: binder mmap fix88 "
                             "pid=%d domain %d %llu bytes -> slot "
                             "%#lx ok\n", req.pid, domain,
                             (unsigned long long)req.data.args[1],
@@ -8437,7 +8477,7 @@ static int supervise(int nfd, pid_t initial) {
                 peercred_logged = 1;
                 fprintf(stderr,
                         "skernel: getsockopt SO_PEERCRED faked "
-                        "fix87 pid=%d -> uid=1000\n", req.pid);
+                        "fix88 pid=%d -> uid=1000\n", req.pid);
             }
             child_write(req.pid, req.data.args[3], &cred,
                         sizeof(cred));
@@ -8450,7 +8490,7 @@ static int supervise(int nfd, pid_t initial) {
             if ((int)req.data.args[0] == g_zygote_sock_fd ||
                 (int)req.data.args[0] == g_usap_sock_fd)
                 fprintf(stderr,
-                        "skernel: accept fix87 pid=%d on init "
+                        "skernel: accept fix88 pid=%d on init "
                         "socket fd=%d\n",
                         req.pid, (int)req.data.args[0]);
             respond_continue(nfd, &req);
@@ -8932,7 +8972,7 @@ static void props_init(void) {
         }
         prop_set("ro.zygote", "zygote64", 1);
         fprintf(stderr,
-                "skernel: 64-only props fix87 ro.zygote=%s "
+                "skernel: 64-only props fix88 ro.zygote=%s "
                 "abilist=%s abilist32='%s'\n",
                 prop_get("ro.zygote"),
                 prop_get("ro.product.cpu.abilist"),
