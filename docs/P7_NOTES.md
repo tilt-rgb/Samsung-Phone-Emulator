@@ -639,3 +639,16 @@ undefined symbols found libhwui was the only __aarch64_*
 offender; rebuilt stub undefined is only strlen (libc).
 Marker `p7-fix44-hwuistub`, handler fix44. Rootfs contents
 only, no guest files in repo.
+
+## P7 fix45 hwui stub SONAME
+Fix44 log: P6A PASS frames163, CANNOT LINK app_process64
+cannot find "libhwui.so" from verneed[3] in DT_NEEDED list
+for /memfd:skernel-lib. Cause: hwui stub rebuilt in
+fix43/44 without -Wl,-soname; supervisor delivers libs via
+memfd, so bionic linker identifies loaded lib only by
+DT_SONAME and cannot match DT_NEEDED libhwui.so. Fix45:
+rebuild hwui stub with -Wl,-soname,libhwui.so (keeping
+-mno-outline-atomics); audit of every .so in rootfs found
+only libhwui.so and libskernel-crash.so missing SONAME,
+both fixed, re-audit clean. Marker `p7-fix45-hwuisoname`,
+handler fix45. Rootfs contents only, no guest files in repo.
