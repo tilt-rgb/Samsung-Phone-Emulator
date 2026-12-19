@@ -322,3 +322,10 @@ Fix16 dalvikvm RuntimeInit failure is missing JNI natives
 mirrors .jar/.dex/.dm opens with pid to stderr so the log
 shows exactly which jars app_process opens. Marker
 `p7-fix17-jar-open`.
+
+## P7 fix18 services.jar in bootclasspath
+Fix17 jar-open log: app_process opens every boot jar twice,
+all ok, then NCDFE. Missing class may live in services.jar
+(system_server classes referenced by framework init).
+Fix18 adds services.jar to rootfs + BOOTCLASSPATH.
+Marker `p7-fix18-services`.
