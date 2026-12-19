@@ -42,11 +42,18 @@ run_try() {
   fi
   # fix50: decisive lines from the WHOLE capture first (abort
   # reason was cut by head/tail snip at 53KB), then head+tail.
-  { echo P7-KEY-BEGIN; grep -E 'abort|Abort|FATAL|fix71|set_sched_policy|ZygoteProcess|unix connect|unix bind|SO_PEERCRED|accept fix71|64-only|ZygoteSecurityException|set_cpuset_policy|CAPBSET|fs_prepare|mkdir parents|setgroups|setres|PR_SET_SECCOMP|setcontext|SystemServer|Unsupported st_mode|Unable to stat|Not allowlisted|Unable to fetch|unshare|socket|Socket|system_server|SystemServer|runSelectLoop|Check failed|allowlisted|fd audit|UnsatisfiedLinkError|Exception|died|preload|Preload|Zygote|hyphen|Hyphen|Cannot|CANNOT|not found|No such' /data/p7-$name.out | tail -n 60; echo P7-KEY-END; head -n 25 /data/p7-$name.out; echo P7-ERR-SNIP; tail -n 45 /data/p7-$name.out; } | while IFS= read -r l; do echo "P7-ERR $name: $l"; done
+  # fix72: zygote-ss died exit137 in 3-4s in EVERY run fix67-71
+  # (not the 30s timeout): child aborts ~1s after ProcessState,
+  # parent zygote exits with it, abort reason was cut by the
+  # KEY tail-60 full of preload spam + tail-45 snip. KEY now
+  # excludes preload/nativeloader spam, keeps crash sig/fault/pc
+  # and SystemServer bootstrap tags, tail 80; ss timeout 90s
+  # real (supervisor budget raised to 240s in MainActivity).
+  { echo P7-KEY-BEGIN; grep -E 'abort|Abort|FATAL|fix72|SKERNEL-CRASH (sig=|fault=|pc=|lr=|map |pc-off)|set_sched_policy|ZygoteProcess|unix connect|unix bind|SO_PEERCRED|accept fix72|64-only|ZygoteSecurityException|CAPBSET|setgroups|setres|PR_SET_SECCOMP|SystemServer|SystemServiceManager|Installer|installd|ActivityManager|PackageManager|PowerManager|DisplayManager|Watchdog|boot_progress|AndroidRuntime|FATAL EXCEPTION|Abort message|Check failed|ServiceManager|servicemanager|ProcessState|Forked child|Accepting|runSelectLoop|UnsatisfiedLinkError|Exception|died|Cannot|CANNOT|not found|No such|failed|Failed' /data/p7-$name.out | grep -vE 'Zygote64Timing|Preload|preload|nativeloader|WebViewFactory|qti_performance|preloaded' | tail -n 80; echo P7-KEY-END; head -n 25 /data/p7-$name.out; echo P7-ERR-SNIP; tail -n 80 /data/p7-$name.out; } | while IFS= read -r l; do echo "P7-ERR $name: $l"; done
 }
 run_try dalvikvm 15 /apex/com.android.art/bin/dalvikvm64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$CORE -cp /system/framework/skernel-hello.jar dev.skernel.Hello
-run_try app-crash 20 env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin dev.skernel.Hello
-run_try zygote-crash 25 env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xzygote -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin --zygote --socket-name=zygote
-run_try zygote-ss-crash 30 env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xzygote -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin --zygote --start-system-server --socket-name=zygote
+run_try app-crash 10 env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin dev.skernel.Hello
+run_try zygote-crash 15 env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xzygote -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin --zygote --socket-name=zygote
+run_try zygote-ss-crash 90 env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xzygote -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin --zygote --start-system-server --socket-name=zygote
 if [ -f /data/p7-hello.txt ]; then echo "P7 file:"; cat /data/p7-hello.txt; fi
 echo "P7-TIME $(date +%H:%M:%S) P7-TEST DONE"

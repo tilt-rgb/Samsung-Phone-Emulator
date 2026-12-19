@@ -1176,3 +1176,31 @@ Supervisor musl recompiled, no glibc. p7-test P7-KEY fix71
 (+64-only, ZygoteSecurityException). Marker
 `p7-fix71-64only`, handler fix71. Own source only, no guest
 files in repo.
+
+## P7 fix72 system_server death capture + real timeout
+Fix71 log: 64-only props ok, no zygote_secondary connect, no
+ZygoteSecurityException, fork child 18026, specialization
+faked, child entered (ProcessState 2M binder tid 18044), then
+exit137 only 4s after P7-TRY (30s timeout claimed). Cause
+PROVEN from logs fix67-71: zygote-ss exits 137 in 3-4s in
+EVERY run -- it is not the toybox timeout, supervisor watchdog
+(120s) or leftover kill. Child aborts ~1s after ProcessState
+(crash dump tail: pc-off 0x450b0 = guest libc abort+0xa8,
+same every run; binder proc-died child before exit) and the
+parent zygote exits with its system_server. Abort reason was
+invisible: P7-KEY tail-60 was full of preload spam, tail-45
+snip cut sig/reason, and SystemServer bootstrap INFO guestlog
+was not mirrored to stderr (only W/E/F + HAL tags). Fix72:
+p7-test zygote-ss timeout 90s real (app 10s, zygote 15s),
+MainActivity P7 supervisor budget 120->240s, watchdog
+140->260s; P7-KEY excludes preload/nativeloader spam, keeps
+SKERNEL-CRASH sig/fault/pc/lr/map and SystemServer/
+SystemServiceManager/Installer/installd/ActivityManager/
+PackageManager/PowerManager/DisplayManager/Watchdog/
+boot_progress/AndroidRuntime/Abort message lines, tail 80
+(filter tested on synthetic capture); supervisor logdw sink
+mirrors those bootstrap tags at INFO to stderr; MainActivity
+DIAG guestlog quota includes them. Preload clang -fno-builtin
+(fix69 lesson), memset disasm byte loop, 31 exports.
+Supervisor musl recompiled, no glibc. Marker
+`p7-fix72-sstimeout`, handler fix72. Own source only.
