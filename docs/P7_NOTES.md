@@ -251,3 +251,13 @@ RuntimeInit, not Hello. Fix8 puts hello jar in both env
 BOOTCLASSPATH and -Xbootclasspath, adds -verbose:class and
 widens P7-ERR tail to 40 so last loaded classes are visible.
 Rootfs marker `p7-fix8-verbose-class`. Supervisor unchanged.
+
+## P7 fix9 (device fix8: still NCDFE, verbose:class silent)
+Fix8 full log: same NCDFE boot loader, -verbose:class produced
+no lines. Hello jar classes.dex was DEFLATED inside the jar;
+every real bootclasspath jar stores classes.dex uncompressed
+(ART mmaps boot dex files). Dalvikvm -cp tolerates compressed
+dex (extracts), boot classpath likely drops it silently.
+Fix9 repacks skernel-hello.jar with classes.dex STORED.
+Rootfs marker `p7-fix9-hello-stored-dex`. Supervisor/p7-test
+unchanged from fix8.
