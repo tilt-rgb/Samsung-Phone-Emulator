@@ -242,3 +242,12 @@ SYSTEMSERVERCLASSPATH is appended to boot). Fix7 appends
 skernel-hello.jar to -Xbootclasspath for the app_process
 attempt. Rootfs marker `p7-fix7-hello-bootclasspath`.
 Supervisor unchanged.
+
+## P7 fix8 (device fix7: still NCDFE boot loader)
+Fix7 log identical NCDFE. Either the -Xbootclasspath option
+is overridden from BOOTCLASSPATH env (hello jar not in env),
+or the missing class is a framework dependency during
+RuntimeInit, not Hello. Fix8 puts hello jar in both env
+BOOTCLASSPATH and -Xbootclasspath, adds -verbose:class and
+widens P7-ERR tail to 40 so last loaded classes are visible.
+Rootfs marker `p7-fix8-verbose-class`. Supervisor unchanged.

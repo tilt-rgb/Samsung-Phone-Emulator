@@ -66,9 +66,16 @@ echo "P7-TRY app_process64"
 # only -- that is why system_server lives on
 # SYSTEMSERVERCLASSPATH appended to boot. Put hello jar on
 # -Xbootclasspath for the app_process attempt.
-timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH:/system/framework/skernel-hello.jar -classpath /system/framework/skernel-hello.jar /system/bin dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
+# fix8: fix7 still NCDFE boot loader with hello on
+# -Xbootclasspath. Either ART/AndroidRuntime overrides the
+# option from BOOTCLASSPATH env (hello not in env), or the
+# missing class is a framework dependency, not Hello. Put
+# hello in BOTH env and option, and -verbose:class so DIAG
+# tail shows last classes loaded before the failure.
+export BOOTCLASSPATH=$BOOTCLASSPATH:/system/framework/skernel-hello.jar
+timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -verbose:class -Xbootclasspath:$BOOTCLASSPATH -classpath /system/framework/skernel-hello.jar /system/bin dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
 echo "P7 app_process exit=$?"
 cat /data/p7-app.out
-{ head -n 12 /data/p7-app.err; echo P7-ERR-SNIP; tail -n 18 /data/p7-app.err; } | while IFS= read -r l; do echo "P7-ERR app_process: $l"; done
+{ head -n 12 /data/p7-app.err; echo P7-ERR-SNIP; tail -n 40 /data/p7-app.err; } | while IFS= read -r l; do echo "P7-ERR app_process: $l"; done
 if [ -f /data/p7-hello.txt ]; then echo "P7 file:"; cat /data/p7-hello.txt; fi
 echo "P7-TEST DONE"
