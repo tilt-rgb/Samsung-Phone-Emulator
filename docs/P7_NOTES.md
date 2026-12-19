@@ -1260,3 +1260,24 @@ loop no self-call, 31 exports. Supervisor musl recompiled
 353504B, no glibc. p7-test P7-KEY fix74. Marker
 `p7-fix74-ssregistry`, handler fix74, rootfs 823 entries.
 Own source only, no guest jars in repo.
+
+## P7 fix75 rootfs tar prefix repack (fix74 packaging regression)
+Device log fix74: P4A-EXTRACT-FAIL rootfs prefix missing
+in tar, p3-p6-test exists=false, rootfs-version unreadable,
+everything FAIL -- the fix74 rootfs tar was packed from
+inside rootfs/ (entries ./product/...), losing the rootfs/
+prefix the MainActivity extractor expects (same lesson as
+fix2). Proven by listing assets/rootfs-p5.tar.gz in both
+APKs: fix73 first entry rootfs, 815 entries; fix74 first
+entry ., ./product, 823 entries, no
+rootfs/system/etc/skernel-rootfs-version. Fix75 repacks
+the same fix74 rootfs (823 entries, APEX initializer jars
+included) with the rootfs/ prefix, marker
+p7-fix75-tarprefix, log bump fix75 only. Preload clang
+-fno-builtin (fix69 lesson), memset disasm byte loop no
+self-call, 31 exports identical to fix74. Supervisor musl
+recompiled, no glibc. Verified before delivery: tar
+listing prefix/marker/p7-test/new jars, local extraction
+simulation into a clean dir (rootfs/system/etc/
+skernel-rootfs-version + p*-test present). Own source
+only, no guest jars in repo.
