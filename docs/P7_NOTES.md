@@ -261,3 +261,15 @@ dex (extracts), boot classpath likely drops it silently.
 Fix9 repacks skernel-hello.jar with classes.dex STORED.
 Rootfs marker `p7-fix9-hello-stored-dex`. Supervisor/p7-test
 unchanged from fix8.
+
+## P7 fix10 (device fix9: still NCDFE; real cause found)
+`-classpath` is not an app_process vm option. Its option loop
+stops at the first non-dash argument, so in
+`app_process64 -X... -classpath /system/framework/skernel-hello.jar /system/bin dev.skernel.Hello`
+the jar path became cmd-dir, `/system/bin` became the class
+name and Hello an argument. FindClass("/system/bin") on the
+boot loader is exactly the NCDFE since fix6; the .dm probe
+came from CLASSPATH env. Fix10 drops `-classpath <jar>` (and
+the silent -verbose:class); CLASSPATH env already carries the
+hello jar, bootclasspath env/option keep it too, dex stored.
+Rootfs marker `p7-fix10-no-classpath-option`.

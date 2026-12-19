@@ -73,7 +73,13 @@ echo "P7-TRY app_process64"
 # hello in BOTH env and option, and -verbose:class so DIAG
 # tail shows last classes loaded before the failure.
 export BOOTCLASSPATH=$BOOTCLASSPATH:/system/framework/skernel-hello.jar
-timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -verbose:class -Xbootclasspath:$BOOTCLASSPATH -classpath /system/framework/skernel-hello.jar /system/bin dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
+# fix10: -classpath is NOT an app_process vm option. The
+# option loop stops at the first non-dash arg, so the jar
+# path became cmd-dir, /system/bin became the class name and
+# dev.skernel.Hello an argument: FindClass("/system/bin")
+# on the boot loader = the NCDFE seen since fix6. Classpath
+# for app_process comes from CLASSPATH env (already set).
+timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH /system/bin dev.skernel.Hello >/data/p7-app.out 2>/data/p7-app.err
 echo "P7 app_process exit=$?"
 cat /data/p7-app.out
 { head -n 12 /data/p7-app.err; echo P7-ERR-SNIP; tail -n 40 /data/p7-app.err; } | while IFS= read -r l; do echo "P7-ERR app_process: $l"; done
