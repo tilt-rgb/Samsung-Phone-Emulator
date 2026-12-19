@@ -155,7 +155,7 @@ public class MainActivity extends Activity {
                 "execve_self"};
         for (String t : tests) {
             int rc = runProcess(new String[]{probe.getAbsolutePath(), t,
-                    probe.getAbsolutePath()}, files, 15);
+                    probe.getAbsolutePath()}, files, 5);
             log("P4A probe test=" + t + " exit=" + rc
                     + (rc == 159 ? " (SIGSYS kill)" : rc == 42 ? " (SIGSYS trapped, see above)" : ""));
         }
@@ -175,7 +175,7 @@ public class MainActivity extends Activity {
                 rootfs.getAbsolutePath(),
                 "/system/bin/sh", "/system/bin/p3-test"};
         StringBuilder captured = new StringBuilder();
-        int rc = runProcess(cmd, files, 120, captured);
+        int rc = runProcess(cmd, files, 75, captured);
         log("P4A skernel exit=" + rc);
         String s = captured.toString();
         boolean p3pass = s.contains("Found 1 services")
@@ -194,7 +194,7 @@ public class MainActivity extends Activity {
                 rootfs.getAbsolutePath(),
                 "/system/bin/sh", "/system/bin/p4-test"};
         StringBuilder captured4 = new StringBuilder();
-        int rc4 = runProcess(cmd4, files, 120, captured4);
+        int rc4 = runProcess(cmd4, files, 75, captured4);
         log("P4B skernel exit=" + rc4);
         String s4 = captured4.toString();
         boolean p4pass = s4.contains("FRAME-TEST PASS")
@@ -206,6 +206,7 @@ public class MainActivity extends Activity {
         // P5a: real guest libgui client + fake gralloc mapper.
         // Pattern is diagonal gradient + white square + magenta
         // border, distinct from frame_test's vertical bars.
+        lastFrameSeq = -1; frameFile.delete();
         int seqBefore5 = lastFrameSeq;
         File log5 = new File(files, "p5a.log");
         String[] cmd5 = new String[]{
@@ -216,7 +217,7 @@ public class MainActivity extends Activity {
                 rootfs.getAbsolutePath(),
                 "/system/bin/sh", "/system/bin/p5-test"};
         StringBuilder captured5 = new StringBuilder();
-        int rc5 = runProcess(cmd5, files, 120, captured5);
+        int rc5 = runProcess(cmd5, files, 75, captured5);
         log("P5A skernel exit=" + rc5);
         String s5 = captured5.toString();
         boolean p5pass = s5.contains("LIBGUI-TEST PASS")
@@ -228,6 +229,7 @@ public class MainActivity extends Activity {
         printDiagSummary(s5, rc5, log5);
         // P6: real Samsung bootanimation (QMG via BLASTBufferQueue
         // -> supervisor setTransactionState present + release).
+        lastFrameSeq = -1; frameFile.delete();
         int seqBefore6 = lastFrameSeq;
         File log6 = new File(files, "p6a.log");
         String[] cmd6 = new String[]{
@@ -238,10 +240,11 @@ public class MainActivity extends Activity {
                 rootfs.getAbsolutePath(),
                 "/system/bin/sh", "/system/bin/p6-test"};
         StringBuilder captured6 = new StringBuilder();
-        int rc6 = runProcess(cmd6, files, 120, captured6);
+        int rc6 = runProcess(cmd6, files, 75, captured6);
         log("P6A skernel exit=" + rc6);
         String s6 = captured6.toString();
-        int frames6 = lastFrameSeq - seqBefore6;
+        int frames6 = lastFrameSeq > seqBefore6
+                ? lastFrameSeq - Math.max(seqBefore6, 0) : 0;
         boolean p6pass = s6.contains("P6-BOOTANIM ALIVE")
                 && frames6 >= 10;
         log(p6pass ? "P6A-RESULT PASS (Samsung bootanimation on "
@@ -256,12 +259,12 @@ public class MainActivity extends Activity {
         String[] cmd7 = new String[]{
                 skernel.getAbsolutePath(),
                 "--log", log7.getAbsolutePath(),
-                "--timeout", "90",
+                "--timeout", "120",
                 "--frame-file", frameFile.getAbsolutePath(),
                 rootfs.getAbsolutePath(),
                 "/system/bin/sh", "/system/bin/p7-test"};
         StringBuilder captured7 = new StringBuilder();
-        int rc7 = runProcess(cmd7, files, 150, captured7);
+        int rc7 = runProcess(cmd7, files, 140, captured7);
         log("P7 skernel exit=" + rc7);
         String s7 = captured7.toString();
         boolean p7pass = s7.contains("P7-JAVA PASS");

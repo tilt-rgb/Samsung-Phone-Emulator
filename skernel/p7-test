@@ -1,36 +1,15 @@
 #!/system/bin/sh
-# P7: guest ART + app_process64 smallest proof.
-# fix1: app_process64 exited 0 silently on device because
-# ro.product.cpu.abilist64 was empty (supervisor now synthesizes
-# it like init; app_process turns that prop into --abi-list
-# internally -- passing it on the cmdline breaks parsing, fix4).
-# fix4/fix5: device fix3/fix4 dalvikvm+app_process exit=1 was
-# ART ProtectStack mprotect(stack_base, PROT_NONE) -> ENOMEM.
-# Bionic pthread_getattr_np(main) reads startstack from
-# /proc/self/stat (not the current SP), finds that maps VMA, and
-# reports stack_base = VMA end - RLIMIT_STACK. Fix4's 64KB guard
-# below the fake stack was not enough because stat still pointed
-# at the host kernel [stack]. Fix5 records the fake stack VMA in
-# the shared page and supervisor rewrites startstack in fake
-# /proc/self/stat to the fake stack end.
-# app_process exit=134 "no class name": --abi-list= after cmd-dir
-# is NOT a recognized app_process option in guest A14 (disasm:
-# second arg loop only knows --zygote/--start-system-server/
-# --application/--nice-name=; any other "--*" breaks the loop
-# with className empty -> LOG_FATAL). --abi-list is synthesized
-# internally from ro.product.cpu.abilist64 prop. Removed below;
-# -classpath <jar> before cmd-dir IS consumed as a VM option
-# pair (first loop special-cases -cp/-classpath).
-# fix3: device abort (dalvikvm exit=1, app_process exit=134)
-# with no guestlog in DIAG. Root causes reproduced under qemu:
-# ld.config had no com_android_art/i18n/runtime exported
-# namespaces and system namespace was not linked to default, so
-# nativebridge preload of public libs loaded a second libc copy
-# (TLS IE abort); public.libraries.txt listed libs absent from
-# the rootfs (preload fatal); libicu_jni/core-icu4j/icudt and
-# ANDROID_I18N_ROOT/ANDROID_TZDATA_ROOT were missing. Rootfs
-# fix3 fixes all of those; stderr is captured below as P7-ERR
-# so an abort reason can never be filtered out of DIAG again.
+# P7 streamlined (fix38): decisive attempts only.
+# fix37 device run hung: old script had 11 attempts with
+# 25-35s timeouts (worst case ~325s) but MainActivity gave
+# the supervisor --timeout 90, so it killed the guest at 90s
+# mid app_process-env-only (exit137) and the run looked hung.
+# Now: 4 attempts, hard per-attempt timeouts summing <=90s,
+# timestamped progress, tail capture, leftover guest procs
+# killed after a timeout. Supervisor budget in MainActivity
+# is 120s, so the script always finishes first and prints
+# P7-TEST DONE even if every attempt blocks (zygote preload /
+# socket accept / binder wait now surface as exit=124).
 echo "rootfs-version=$(cat /system/etc/skernel-rootfs-version 2>/dev/null)"
 export ANDROID_ROOT=/system
 export ANDROID_DATA=/data
@@ -38,116 +17,28 @@ export ANDROID_ART_ROOT=/apex/com.android.art
 export ANDROID_I18N_ROOT=/apex/com.android.i18n
 export ANDROID_TZDATA_ROOT=/apex/com.android.tzdata
 CORE=/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar:/apex/com.android.i18n/javalib/core-icu4j.jar
-# fix6: device fix5 passed ProtectStack (ART + RuntimeInit up),
-# then FATAL NoClassDefFoundError "Class not found using the
-# boot class loader". Bootclasspath was only framework+ext;
-# real bootclasspath.pb also lists framework-graphics,
-# telephony-common, voip-common, ims-common, knoxsdk, tcmiface,
-# telephony-ext, QPerformance, UxPerformance, esecomm.
-# Rootfs fix6 adds those jars; use the real list/order here.
-export BOOTCLASSPATH=$CORE:/system/framework/framework.jar:/system/framework/framework-graphics.jar:/system/framework/ext.jar:/system/framework/telephony-common.jar:/system/framework/voip-common.jar:/system/framework/ims-common.jar:/system/framework/knoxsdk.jar:/system/framework/tcmiface.jar:/system/framework/telephony-ext.jar:/system/framework/QPerformance.jar:/system/framework/UxPerformance.jar:/system/framework/esecomm.jar
+export BOOTCLASSPATH=$CORE:/system/framework/framework.jar:/system/framework/framework-graphics.jar:/system/framework/ext.jar:/system/framework/telephony-common.jar:/system/framework/voip-common.jar:/system/framework/ims-common.jar:/system/framework/knoxsdk.jar:/system/framework/tcmiface.jar:/system/framework/telephony-ext.jar:/system/framework/QPerformance.jar:/system/framework/UxPerformance.jar:/system/framework/esecomm.jar:/system/framework/skernel-hello.jar:/system/framework/services.jar:/system/framework/android.net.ipsec.ike.jar:/system/framework/conscrypt.jar:/system/framework/framework-adservices.jar:/system/framework/framework-appsearch.jar:/system/framework/framework-bluetooth.jar:/system/framework/framework-configinfrastructure.jar:/system/framework/framework-connectivity-t.jar:/system/framework/framework-connectivity.jar:/system/framework/framework-devicelock.jar:/system/framework/framework-healthfitness.jar:/system/framework/framework-lifeguard.jar:/system/framework/framework-mediaprovider.jar:/system/framework/framework-ondevicepersonalization.jar:/system/framework/framework-permission-s.jar:/system/framework/framework-permission.jar:/system/framework/framework-scheduling.jar:/system/framework/framework-sdkextensions.jar:/system/framework/framework-sdksandbox.jar:/system/framework/framework-statsd.jar:/system/framework/framework-tethering.jar:/system/framework/framework-virtualization.jar:/system/framework/framework-wifi.jar:/system/framework/updatable-media.jar
 export DEX2OATBOOTCLASSPATH=$CORE
 export CLASSPATH=/system/framework/skernel-hello.jar
 mkdir -p /data/dalvik-cache/arm64 /data/local/tmp
 rm -f /data/p7-hello.txt
 echo "P7 abilist64=$(getprop ro.product.cpu.abilist64 2>/dev/null)"
-echo "P7-TRY dalvikvm64"
-timeout 25 /apex/com.android.art/bin/dalvikvm64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$CORE -cp /system/framework/skernel-hello.jar dev.skernel.Hello >/data/p7-dalvik.out 2>/data/p7-dalvik.err
-echo "P7 dalvikvm exit=$?"
-cat /data/p7-dalvik.out
-{ head -n 12 /data/p7-dalvik.err; echo P7-ERR-SNIP; tail -n 18 /data/p7-dalvik.err; } | while IFS= read -r l; do echo "P7-ERR dalvikvm: $l"; done
-if [ -f /data/p7-hello.txt ]; then echo "P7 file:"; cat /data/p7-hello.txt; fi
-echo "P7-TRY app_process64"
-# fix7: device fix6 dalvikvm P7-HELLO/P7-JAVA PASS (P7-RESULT
-# PASS), but app_process still NoClassDefFoundError boot loader
-# even with hello jar opened from -classpath (ziparchive .dm
-# probe). AndroidRuntime::callStaticMain uses JNI FindClass on
-# the main thread, which resolves via the BOOT class loader
-# only -- that is why system_server lives on
-# SYSTEMSERVERCLASSPATH appended to boot. Put hello jar on
-# -Xbootclasspath for the app_process attempt.
-# fix8: fix7 still NCDFE boot loader with hello on
-# -Xbootclasspath. Either ART/AndroidRuntime overrides the
-# option from BOOTCLASSPATH env (hello not in env), or the
-# missing class is a framework dependency, not Hello. Put
-# hello in BOTH env and option, and -verbose:class so DIAG
-# tail shows last classes loaded before the failure.
-export BOOTCLASSPATH=$BOOTCLASSPATH:/system/framework/skernel-hello.jar:/system/framework/services.jar:/system/framework/android.net.ipsec.ike.jar:/system/framework/conscrypt.jar:/system/framework/framework-adservices.jar:/system/framework/framework-appsearch.jar:/system/framework/framework-bluetooth.jar:/system/framework/framework-configinfrastructure.jar:/system/framework/framework-connectivity-t.jar:/system/framework/framework-connectivity.jar:/system/framework/framework-devicelock.jar:/system/framework/framework-healthfitness.jar:/system/framework/framework-lifeguard.jar:/system/framework/framework-mediaprovider.jar:/system/framework/framework-ondevicepersonalization.jar:/system/framework/framework-permission-s.jar:/system/framework/framework-permission.jar:/system/framework/framework-scheduling.jar:/system/framework/framework-sdkextensions.jar:/system/framework/framework-sdksandbox.jar:/system/framework/framework-statsd.jar:/system/framework/framework-tethering.jar:/system/framework/framework-virtualization.jar:/system/framework/framework-wifi.jar:/system/framework/updatable-media.jar
-# fix10: -classpath is NOT an app_process vm option. The
-# option loop stops at the first non-dash arg, so the jar
-# path became cmd-dir, /system/bin became the class name and
-# dev.skernel.Hello an argument: FindClass("/system/bin")
-# on the boot loader = the NCDFE seen since fix6. Classpath
-# for app_process comes from CLASSPATH env (already set).
-# fix12 diagnostic split (fix11: dex aligned, loader line gone,
-# still NCDFE): (a) dalvikvm boot-only Hello, no -cp, proves
-# boot loader can resolve Hello from bootclasspath jar;
-# (b) app_process with a known boot class RuntimeInit proves
-# app_process class dispatch; (c) app_process Hello as before.
-echo "P7-TRY dalvikvm-boot-only"
-timeout 25 /apex/com.android.art/bin/dalvikvm64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH dev.skernel.Hello >/data/p7-boot.out 2>/data/p7-boot.err
-echo "P7 dalvikvm-boot exit=$?"
-cat /data/p7-boot.out
-tail -n 6 /data/p7-boot.err | while IFS= read -r l; do echo "P7-ERR dalvikvm-boot: $l"; done
-echo "P7-TRY app_process-runtimeinit"
-timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH /system/bin com.android.internal.os.RuntimeInit >/data/p7-ri.out 2>/data/p7-ri.err
-echo "P7 app_process-runtimeinit exit=$?"
-cat /data/p7-ri.out
-tail -n 6 /data/p7-ri.err | while IFS= read -r l; do echo "P7-ERR app_process-ri: $l"; done
-# fix13: fix12 proved dalvikvm boot-only Hello PASS and
-# app_process RuntimeInit (known boot class) also NCDFE, so
-# app_process dispatch/options are the problem, not Hello.
-# Try (a) no -Xbootclasspath option, env only; (b) -classpath
-# pair (first loop special-cases it, per fix4 disasm).
-echo "P7-TRY app_process-env-only"
-timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation /system/bin dev.skernel.Hello >/data/p7-env.out 2>/data/p7-env.err
-echo "P7 app_process-env exit=$?"
-cat /data/p7-env.out
-tail -n 6 /data/p7-env.err | while IFS= read -r l; do echo "P7-ERR app_process-env: $l"; done
-echo "P7-TRY app_process-classpath"
-timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -classpath /system/framework/skernel-hello.jar /system/bin dev.skernel.Hello >/data/p7-cp.out 2>/data/p7-cp.err
-echo "P7 app_process-cp exit=$?"
-cat /data/p7-cp.out
-tail -n 6 /data/p7-cp.err | while IFS= read -r l; do echo "P7-ERR app_process-cp: $l"; done
-# fix14: all fix13 app_process variants NCDFE. Try second-loop
-# flags and slash class name.
-echo "P7-TRY app_process-application"
-timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH /system/bin --application dev.skernel.Hello >/data/p7-appl.out 2>/data/p7-appl.err
-echo "P7 app_process-application exit=$?"
-cat /data/p7-appl.out
-tail -n 6 /data/p7-appl.err | while IFS= read -r l; do echo "P7-ERR app_process-appl: $l"; done
-echo "P7-TRY app_process-slash"
-timeout 35 /system/bin/app_process64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH /system/bin dev/skernel/Hello >/data/p7-slash.out 2>/data/p7-slash.err
-echo "P7 app_process-slash exit=$?"
-cat /data/p7-slash.out
-tail -n 6 /data/p7-slash.err | while IFS= read -r l; do echo "P7-ERR app_process-slash: $l"; done
-# fix15: libandroid_runtime start() FindClass(RuntimeInit),
-# calls RuntimeInit.main (preForkInit/commonInit), then
-# Shutting down VM. NCDFE may be inside RuntimeInit.main
-# itself. Run it directly under dalvikvm boot-only.
-echo "P7-TRY dalvikvm-runtimeinit"
-timeout 25 /apex/com.android.art/bin/dalvikvm64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$BOOTCLASSPATH com.android.internal.os.RuntimeInit >/data/p7-dri.out 2>/data/p7-dri.err
-echo "P7 dalvikvm-runtimeinit exit=$?"
-cat /data/p7-dri.out
-{ head -n 30 /data/p7-dri.err; echo P7-ERR-SNIP; tail -n 30 /data/p7-dri.err; } | while IFS= read -r l; do echo "P7-ERR dalvikvm-ri: $l"; done
-# fix27: fix26 log had a script bug -- the final app_process
-# exit was echoed only after the zygote attempt, so $? was the
-# capture loop's status (bogus exit=0; that app_process still
-# SIGSEGVed after SemAffinityControl, pid in P7-ERR). The
-# -Xint zygote exited 1 silently (empty stderr) instead of
-# 139. Now: capture every exit immediately, try app_process
-# Hello itself with -Xint, and zygote with/without
-# --start-system-server, merged out+err with byte counts.
 run_try() {
-  name=$1; shift
-  echo "P7-TRY $name"
-  timeout 25 "$@" >/data/p7-$name.out 2>&1
+  name=$1; tmo=$2; shift 2
+  echo "P7-TIME $(date +%H:%M:%S) P7-TRY $name timeout=${tmo}s"
+  timeout $tmo "$@" >/data/p7-$name.out 2>&1
   rc=$?
-  echo "P7 $name exit=$rc bytes=$(wc -c </data/p7-$name.out)"
-  { head -n 40 /data/p7-$name.out; echo P7-ERR-SNIP; tail -n 40 /data/p7-$name.out; } | while IFS= read -r l; do echo "P7-ERR $name: $l"; done
+  echo "P7-TIME $(date +%H:%M:%S) P7 $name exit=$rc bytes=$(wc -c </data/p7-$name.out)"
+  if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
+    echo "P7 $name TIMEOUT after ${tmo}s, killing leftovers"
+    killall -9 app_process64 dalvikvm64 2>/dev/null
+    sleep 1
+  fi
+  { head -n 25 /data/p7-$name.out; echo P7-ERR-SNIP; tail -n 45 /data/p7-$name.out; } | while IFS= read -r l; do echo "P7-ERR $name: $l"; done
 }
-run_try app-crash env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin dev.skernel.Hello
-run_try zygote-crash env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin --zygote
-run_try zygote-ss-crash env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin --zygote --start-system-server
+run_try dalvikvm 15 /apex/com.android.art/bin/dalvikvm64 -Xuse-stderr-logger -Xallowinmemorycompilation -Xbootclasspath:$CORE -cp /system/framework/skernel-hello.jar dev.skernel.Hello
+run_try app-crash 20 env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin dev.skernel.Hello
+run_try zygote-crash 25 env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin --zygote
+run_try zygote-ss-crash 30 env LD_PRELOAD=/system/lib64/libskernel-crash.so /system/bin/app_process64 -Xuse-stderr-logger -Xusejit:false -Xbootclasspath:$BOOTCLASSPATH /system/bin --zygote --start-system-server
 if [ -f /data/p7-hello.txt ]; then echo "P7 file:"; cat /data/p7-hello.txt; fi
-echo "P7-TEST DONE"
+echo "P7-TIME $(date +%H:%M:%S) P7-TEST DONE"

@@ -491,3 +491,24 @@ unresolved (vendor/system_ext/adbd-apex libs included).
 Skipped libmedia_jni/libheifcodec_jni closures (~20/18MB,
 not early path). Rootfs contents only, no guest files in
 repo. Marker `p7-fix37-jnilibs`, handler fix37.
+
+## P7 fix38 streamline (hang + P6 frame seq)
+Fix37 device run hung / log truncated mid app_process-env-only,
+app_process-runtimeinit exit137, P6A FAIL frames=-51 frameSeq=39.
+Causes proven from script/app code, not guest: (1) old p7-test
+had 11 attempts x 25-35s timeouts (worst ~325s) but MainActivity
+gave supervisor --timeout 90, so supervisor killed guest at 90s
+before script finished; with JNI libs present attempts now run
+longer/block (preload, zygote socket accept, binder wait), so
+total blew the budget and looked hung. (2) g_frame_seq is
+per-supervisor-process and resets each stage; MainActivity
+computed frames6 = lastFrameSeq - seqBefore6 across stages
+(39 - 90 = -51). Fix38: p7-test decisive attempts only
+(dalvikvm 15s, app-crash 20s, zygote-crash 25s, zygote-ss-crash
+30s; sum <=90s), P7-TIME timestamped progress, tail capture per
+attempt, killall leftovers on timeout (exit124 = blocked, named);
+MainActivity P7 supervisor --timeout 120 / runProcess 140 so
+script prints P7-TEST DONE itself, probe timeout 15->5s, stage
+runProcess 120->75s, frame poller state + frame.bin reset before
+P5/P6 and frames counted stage-locally. Marker
+`p7-fix38-streamline`, handler fix38.
