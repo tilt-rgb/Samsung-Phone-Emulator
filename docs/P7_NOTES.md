@@ -563,3 +563,25 @@ lib-platform-compat-native-api. DT_NEEDED-scope audit
 weak undefs excluded): iter1 bad=0. MainActivity frame
 poller ignores frame.bin older than stage start (stale
 seq). Marker `p7-fix40-preload`, handler fix40.
+
+## P7 fix41 androidfw stub sret crash at preload
+Fix40 log: P6A PASS frames223, dalvikvm exit0, zygote and
+zygote-ss reach "Zygote begin preload" then SIGSEGV139,
+pc in [anon:dalvik-LinearAlloc] pc-off 0x56b8 insn garbage,
+lr libandroid_runtime.so vaddr 0x1f3c34. Disassembly: lr is
+return from blr vtable slot 0x28 (unique_ptr<AssetsProvider>
+destructor) in ApkAssets native load path, after
+ZipAssetsProvider::Create + MultiAssetsProvider::Create.
+Cause proven: rootfs libandroidfw.so was a 78424B stub whose
+functions are 8-byte return-0; Create returns unique_ptr via
+sret pointer, stub never writes it, caller destructs
+uninitialized stack garbage as AssetsProvider -> vtable slot
+jumps into LinearAlloc data. Same stub pattern in
+libminikin/libharfbuzz_ng/libsqlite (font/db preload path).
+Fix41: real libandroidfw (645728B), libminikin,
+libharfbuzz_ng, libsqlite from guest tree; DT-scope symbol
+audit missing=0 for all four. Add framework-res.apk
+(42MB, preloadResources target, was missing) +
+etc/fonts.xml + Roboto/DroidSans subset. Marker
+`p7-fix41-androidfw`, handler fix41. Rootfs contents only,
+no guest files in repo.
