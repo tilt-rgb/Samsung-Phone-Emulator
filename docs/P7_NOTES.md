@@ -419,3 +419,21 @@ log line), still ENOENT abort: host app seccomp likely
 errnos it before supervisor. Fix32 LD_PRELOAD lib also
 interposes sigaction(), faking success for 34, forwarding
 others raw. Marker `p7-fix32-sig34b`.
+
+## P7 fix33 bionic sigaction struct
+Fix32 log: sigaction(34) faked x2 then stack corruption
+SIGABRT. Cause proven: interposer compiled with glibc
+headers, sizeof(struct sigaction)=152B; bionic is 32B
+(flags@0 handler@8 mask@16 restorer@24, guest libc disasm).
+memset(old,0,152) smashed caller canary. Fix33 explicit
+32B struct. Marker `p7-fix33-sig34c`.
+
+## P7 fix34 crash dump maps/regs
+Fix33 log: no stack corruption, sig34 faked, now SIGSEGV
+139 after SemAffinityControl register, fault=0,
+pc=...a09c, lr=pc-0x24, x0 tagged heap ptr,
+x1=0x5c000000. No maps in log, pc unresolvable.
+Fix34 crash handler nostdlib raw syscalls: dumps x0-x30,
+insns pc-16..pc+12, stack qwords, /proc/self/maps lines
+covering pc/lr with pc-off/lr-off; logs every sigaction
+(sig/flags/handler). Marker `p7-fix34-crashdump`.
