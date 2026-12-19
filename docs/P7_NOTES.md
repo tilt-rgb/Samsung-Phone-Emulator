@@ -398,3 +398,9 @@ crash is native init, not JIT. Fix29 preloads
 libskernel-crash.so (musl, own source crash_handler.c)
 printing fault/pc/lr/sp/x0/x1 on SIGSEGV/BUS/ABRT.
 Marker `p7-fix29-crash`.
+
+## P7 fix30 crash handler nostdlib
+Fix29 handler was linked against glibc libc.so.6 (the
+"musl" gcc is aarch64-unknown-linux-gnu): CANNOT LINK.
+Fix30 rebuilds clang --target=aarch64-linux-musl -nostdlib
++ static libc.a, no DT_NEEDED. Marker `p7-fix30-crash2`.
