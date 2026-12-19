@@ -329,3 +329,12 @@ all ok, then NCDFE. Missing class may live in services.jar
 (system_server classes referenced by framework init).
 Fix18 adds services.jar to rootfs + BOOTCLASSPATH.
 Marker `p7-fix18-services`.
+
+## P7 fix19 apex boot jars
+Fix18 services.jar still NCDFE. android.net.TrafficStats
+(commonInit attachSocketTagger) is defined in the tethering
+APEX framework-connectivity.jar, not framework.jar. Real
+BOOTCLASSPATH includes APEX module jars. Fix19 extracts all
+framework-*.jar + conscrypt/updatable-media/ipsec from the
+guest APEX payloads into rootfs and appends to BOOTCLASSPATH.
+Marker `p7-fix19-apex-jars`.

@@ -72,7 +72,7 @@ echo "P7-TRY app_process64"
 # missing class is a framework dependency, not Hello. Put
 # hello in BOTH env and option, and -verbose:class so DIAG
 # tail shows last classes loaded before the failure.
-export BOOTCLASSPATH=$BOOTCLASSPATH:/system/framework/skernel-hello.jar:/system/framework/services.jar
+export BOOTCLASSPATH=$BOOTCLASSPATH:/system/framework/skernel-hello.jar:/system/framework/services.jar:/system/framework/android.net.ipsec.ike.jar:/system/framework/conscrypt.jar:/system/framework/framework-adservices.jar:/system/framework/framework-appsearch.jar:/system/framework/framework-bluetooth.jar:/system/framework/framework-configinfrastructure.jar:/system/framework/framework-connectivity-t.jar:/system/framework/framework-connectivity.jar:/system/framework/framework-devicelock.jar:/system/framework/framework-healthfitness.jar:/system/framework/framework-lifeguard.jar:/system/framework/framework-mediaprovider.jar:/system/framework/framework-ondevicepersonalization.jar:/system/framework/framework-permission-s.jar:/system/framework/framework-permission.jar:/system/framework/framework-scheduling.jar:/system/framework/framework-sdkextensions.jar:/system/framework/framework-sdksandbox.jar:/system/framework/framework-statsd.jar:/system/framework/framework-tethering.jar:/system/framework/framework-virtualization.jar:/system/framework/framework-wifi.jar:/system/framework/updatable-media.jar
 # fix10: -classpath is NOT an app_process vm option. The
 # option loop stops at the first non-dash arg, so the jar
 # path became cmd-dir, /system/bin became the class name and
