@@ -711,3 +711,19 @@ preloadClasses skips it gracefully, adding it risks
 timeout/many class-init walls, deferred deliberately.
 Marker `p7-fix49-compilerrt`, handler fix49. Rootfs
 contents only, no guest files in repo.
+
+## P7 fix50 abort capture + hyphen-data
+Fix49 log: zygote/zygote-ss exit134 SIGABRT after begin
+preload, stderr 53KB, abort reason cut by head/tail
+P7-ERR-SNIP. PC resolved: map fileoff 0x50000 + pc-off
+0x450b0 = vaddr 0x950b0 = guest libc abort@@LIBC (0x95008)
++0xa8, i.e. abort() was called, reason unseen. Next preload
+step after shared libraries is preloadTextResources
+(hyphenation); rootfs had no system/usr/hyphen-data.
+Fix50: (1) p7-test prints P7-KEY block grepping the whole
+capture for abort/FATAL/Check failed/Exception/preload/
+hyphen/not-found lines (tail 60) before head+tail, so the
+abort reason cannot be snipped; (2) guest hyphen-data
+(106 files, 2.1MB) added -- hypothesis, not proven cause.
+Marker `p7-fix50-hyphen`, handler fix50. Rootfs contents
+only, no guest files in repo.
