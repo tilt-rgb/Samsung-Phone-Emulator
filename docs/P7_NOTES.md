@@ -404,3 +404,11 @@ Fix29 handler was linked against glibc libc.so.6 (the
 "musl" gcc is aarch64-unknown-linux-gnu): CANNOT LINK.
 Fix30 rebuilds clang --target=aarch64-linux-musl -nostdlib
 + static libc.a, no DT_NEEDED. Marker `p7-fix30-crash2`.
+
+## P7 fix31 fake rt_sigaction(34)
+Fix30 crash handler revealed real abort: AsynchronousClose-
+Monitor "setting blocked thread signal handler failed: No
+such file or directory", pending IOException, ART abort.
+libandroidio async_close_monitor_static_init sigaction(34).
+Supervisor now fakes rt_sigaction success for 34 like SIGSYS.
+Marker `p7-fix31-sig34`.

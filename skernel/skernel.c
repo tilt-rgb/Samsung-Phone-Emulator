@@ -7339,10 +7339,16 @@ static int supervise(int nfd, pid_t initial) {
         else if (nr == __NR_getcwd)
             handle_getcwd(nfd, &req, t);
         else if (nr == __NR_rt_sigaction &&
-                 (int)req.data.args[0] == SIGSYS) {
-            /* Guest must not replace our exec handler. Pretend the
-             * install worked; report old handler as SIG_DFL. */
-            fprintf(g_log, "  rt_sigaction(SIGSYS) -> faked success\n");
+                 ((int)req.data.args[0] == SIGSYS ||
+                  (int)req.data.args[0] == 34)) {
+            /* Guest must not replace our exec handler. Signal 34
+             * is libandroidio AsynchronousCloseMonitor's blocked-
+             * thread signal; on device its sigaction failed with
+             * ENOENT, leaving a pending IOException that aborted
+             * app_process in RuntimeInit. Pretend both installs
+             * worked; report old handler as SIG_DFL. */
+            fprintf(g_log, "  rt_sigaction(%d) -> faked success\n",
+                    (int)req.data.args[0]);
             respond(nfd, &req, 0, 0, 0);
         } else if (nr == __NR_clone || nr == __NR_clone3) {
             /* Children inherit filter+handler. CLONE_VM|VFORK exec
