@@ -1125,3 +1125,30 @@ translation + SO_PEERCRED kept, log markers bumped to
 fix69. p7-test P7-KEY grep fix69|... Marker
 `p7-fix69-memset`, handler fix69. Own source only, no guest
 files in repo.
+
+## P7 fix70 zygote_secondary connect alias
+Fix69 log: memset regression gone, preload/fork back,
+specialization faked fix69, system_server child entered,
+parent Accepting, but child connected to
+/dev/socket/zygote_secondary -> ECONNREFUSED, loop until
+30s timeout; no primary connect; P7-RESULT PASS. Cause
+PROVEN in guest framework dex: guest is zygote64_32
+(ro.zygote=zygote64_32, abilist32 non-empty);
+ZygoteInit.handleSystemServerProcess in the child calls
+hasSecondZygote(abiList64) -- ro.product.cpu.abilist
+(arm64-v8a,armeabi-v7a,armeabi) != "arm64-v8a" -> true --
+then waitForSecondaryZygote("zygote") ->
+ZygoteProcess.waitForConnectionToZygote("zygote_secondary").
+Correct guest behavior; there is simply no secondary
+(32-bit) zygote here, only the primary on the fix53 init
+socket. Fix70 supervisor: secondary CONNECTS aliased to
+the primary listener (zygote_secondary -> zygote,
+usap_pool_secondary -> usap_pool_primary), logged
+"(alias fix70)"; bind NOT aliased (a real secondary
+binding its own name must not collide with the primary).
+Parent zygote accepts; fix68 SO_PEERCRED fake unchanged.
+Preload only log bump, rebuilt clang -fno-builtin
+(fix69 lesson), memset disasm = byte loop, no self-call,
+exports identical. p7-test P7-KEY fix70. Marker
+`p7-fix70-zygotealias`, handler fix70. Own source only,
+no guest files in repo.
